@@ -81,13 +81,15 @@ try {
   const gnu = execFileSync(tar, ['--version'], {encoding:'utf8'}).includes('GNU tar')
   const reproducible = gnu ? ['--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
     '--mode=u+rw,go+r,go-w', '--format=gnu'] : process.platform === 'darwin' ? ['--no-xattrs', '--no-mac-metadata'] : []
+  // Some gzip implementations write the current time even when reading tar from stdin.
+  const compression = gnu ? ['--use-compress-program=gzip -n'] : ['-z']
   for (const [archive, files] of [
     ['pi-runtime.tar.gz', ['runtime', ...dependencies, ...engine]],
     ['runtime-code.tar.gz', ['runtime', ...engine]],
     ['runtime-deps.tar.gz', dependencies],
   ]) {
     // Dereference links because installed versions also run without Windows symlink privileges.
-    execFileSync(tar, [...reproducible, '-chzf', resolve(out, archive + '.tmp'), '-X', excludeFile, ...files],
+    execFileSync(tar, [...reproducible, ...compression, '-chf', resolve(out, archive + '.tmp'), '-X', excludeFile, ...files],
       { env: { ...process.env, COPYFILE_DISABLE: '1' } })
     publish(archive)
   }
