@@ -1,0 +1,454 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const windows = process.platform === 'win32'
+const powershell = process.env.IAGENT_TEST_POWERSHELL || (windows && 'powershell.exe')
+const installer = name => fileURLToPath(new URL('../install/' + name, import.meta.url))
+const checksum = 'a'.repeat(64)
+const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+
+async function fixture(t, binary) {
+  const home = await mkdtemp(join(tmpdir(), 'iagent-install-progress-'))
+  const server = createServer((req, res) => {
+    if (req.url === '/install/sha256.txt') {
+      res.end(`${checksum}  ${binary}\n${checksum}  pi-runtime.tar.gz\n`)
+    } else if (req.url === '/install/' + binary) {
+      res.setHeader('Content-Length', 256_000)
+      res.end(Buffer.alloc(256_000))
+    } else {
+      res.writeHead(404).end()
+    }
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve))
+    await rm(home, { recursive: true, force: true })
+  })
+  const site = 'http://127.0.0.1:' + server.address().port
+  const env = { ...process.env, HOME: home, XDG_DATA_HOME: home, USERPROFILE: home, LOCALAPPDATA: home, IAGENT_UPDATE: '1' }
+  return { home, site, env }
+}
+
+function run(file, args, env) {
+  return new Promise(resolve => {
+    execFile(file, args, { env, timeout: 15000 }, (error, stdout, stderr) => resolve({ error, output: stdout + stderr }))
+  })
+}
+
+function terminal(file, args, env) {
+  // BSD script needs a terminal of its own. Give only stderr a PTY so this
+  // also checks that redirected stdout does not suppress the curl meter.
+  const pty = `import errno, os, pty, subprocess, sys
+master, slave = pty.openpty()
+child = subprocess.Popen(sys.argv[1:], stderr=slave)
+os.close(slave)
+try:
+    while True:
+        data = os.read(master, 8192)
+        if not data:
+            break
+        sys.stderr.buffer.write(data)
+except OSError as error:
+    if error.errno != errno.EIO:
+        raise
+finally:
+    os.close(master)
+sys.exit(child.wait())`
+  return run('python3', ['-c', pty, file, ...args], env)
+}
+
+test('Unix installer shows stage names in pipes and a real curl meter in a terminal', { skip: windows }, async t => {
+  const { site, env } = await fixture(t, `agent-${process.platform}-${arch}`)
+  const args = [installer('install.sh'), site]
+  const piped = await run('sh', args, env)
+  assert.ok(piped.error, piped.output)
+  assert.match(piped.output, /\[1\/6\] 获取版本清单[\s\S]+\[2\/6\] 准备 Agent 主程序[\s\S]+安装包校验失败/)
+  assert.doesNotMatch(piped.output, /[\r\x1b]|100\.0%|\[3\/6\]/)
+
+  const interactive = await terminal('sh', args, env)
+  assert.ok(interactive.error, interactive.output)
+  assert.match(interactive.output, /#+\s+100\.0%/)
+  assert.match(interactive.output, /安装包校验失败/)
+  assert.doesNotMatch(interactive.output, /\[3\/6\]/)
+})
+
+test('Unix installer selects a compatible Node.js by explicit path', { skip: windows }, async t => {
+  const os = process.platform
+  const nodeArch = process.arch === 'arm64' ? 'arm64' : 'x64'
+  const nodeDist = `node-v24.21.0-${os}-${nodeArch}`
+  const script = installer('install.sh')
+  const scriptSource = await readFile(script, 'utf8')
+  const pin = scriptSource.match(new RegExp(`${os}-${nodeArch}\\) node_sha=([0-9a-f]{64})`))?.[1]
+  assert.ok(pin, 'portable Node checksum for the test platform')
+  const fakeNode = (version, exitCode) => `#!/bin/sh
+case "$1" in
+  -e) exit ${exitCode} ;;
+  -p) printf '%s\\n' "$0" ;;
+  --version) printf '%s\\n' '${version}' ;;
+  *) exit 1 ;;
+esac
+`
+
+  for (const scenario of [
+    { name: 'downloads with Node 22.14.0 on PATH', download: true },
+    { name: 'replaces an incomplete portable directory', download: true, leftover: true },
+    { name: 'reuses a compatible portable binary first', portable: true, system: true },
+    { name: 'falls back to a compatible system binary', leftover: true, system: true },
+  ]) {
+    await t.test(scenario.name, async t => {
+      const home = await mkdtemp(join(tmpdir(), 'iagent-node-selection-'))
+      t.after(() => rm(home, { recursive: true, force: true }))
+      const base = join(home, 'iagent-browser')
+      const bin = join(home, 'fixture bin')
+      const nodeDir = join(base, nodeDist)
+      const portable = join(nodeDir, 'bin', 'node')
+      const release = join(base, 'releases', `${checksum}-${checksum}`)
+      await mkdir(bin)
+      await mkdir(release, { recursive: true })
+      await writeFile(join(bin, 'node'), scenario.system ? fakeNode('v22.19.0', 0) : fakeNode('v22.14.0', 1), { mode: 0o755 })
+      if (scenario.leftover) await mkdir(nodeDir)
+      if (scenario.portable) {
+        await mkdir(join(nodeDir, 'bin'), { recursive: true })
+        await writeFile(portable, fakeNode('v24.21.0', 0), { mode: 0o755 })
+      }
+      if (scenario.download) {
+        const archiveBin = join(home, nodeDist, 'bin')
+        await mkdir(archiveBin, { recursive: true })
+        await writeFile(join(archiveBin, 'node'), fakeNode('v24.21.0', 0), { mode: 0o755 })
+        const archive = await run('/usr/bin/tar', ['-czf', join(home, 'node.tgz'), '-C', home, nodeDist], process.env)
+        assert.equal(archive.error, null, archive.output)
+      }
+      await writeFile(join(home, 'manifest'), `${checksum}  agent-${os}-${arch}\n${checksum}  pi-runtime.tar.gz\n`)
+      await writeFile(join(bin, 'curl'), `#!/bin/sh
+while [ "$1" != -o ]; do
+  case "$1" in
+    */sha256.txt) source="$HOME/manifest" ;;
+    */SHASUMS256.txt) exit 1 ;;
+    */${nodeDist}.tar.gz) source="$HOME/node.tgz" ;;
+  esac
+  shift
+done
+cp "${'$'}{source:?unexpected download}" "$2"
+`, { mode: 0o755 })
+      // Keep the upstream pin in the production script and substitute the digest only for the fixture archive.
+      await writeFile(join(bin, 'sha256sum'), `#!/bin/sh
+case "$1" in
+  */node.tgz) printf '%s  %s\\n' '${pin}' "$1" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 })
+      await writeFile(join(release, 'agent'), `#!/bin/sh
+test "$1" = setup || exit 1
+shift
+while [ "$#" -ge 2 ]; do
+  if [ "$1" = -node ]; then
+    printf '%s\\n' "$2" > "$HOME/selected-node"
+    exit 0
+  fi
+  shift 2
+done
+exit 1
+`, { mode: 0o755 })
+      for (const command of ['dscacheutil', 'launchctl', 'loginctl', 'systemctl']) {
+        await writeFile(join(bin, command), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+      }
+      const env = { HOME: home, XDG_DATA_HOME: home, XDG_CONFIG_HOME: join(home, 'config'),
+        PATH: bin + ':/usr/bin:/bin', IAGENT_UPDATE: '1' }
+      const installed = await run('/bin/sh', [script, 'http://127.0.0.1'], env)
+      assert.equal(installed.error, null, installed.output)
+      const expected = scenario.download || scenario.portable ? portable : join(bin, 'node')
+      const selected = (await readFile(join(home, 'selected-node'), 'utf8')).trimEnd()
+      assert.equal(selected, expected)
+      const version = await run(selected, ['--version'], env)
+      assert.equal(version.error, null, version.output)
+      assert.equal(version.output.trim(), expected === portable ? 'v24.21.0' : 'v22.19.0')
+      assert.equal(installed.output.includes('正在解压便携版 Node.js'), Boolean(scenario.download))
+    })
+  }
+})
+
+test('PowerShell reports stages, fails checksum validation, and confines the meter to the console', { skip: !powershell }, async t => {
+  const { home, site, env } = await fixture(t, `agent-windows-${arch}.exe`)
+  if (!windows) {
+    const bin = join(home, 'bin')
+    await mkdir(bin)
+    await symlink('/usr/bin/curl', join(bin, 'curl.exe'))
+    env.PATH = bin + delimiter + env.PATH
+    env.PROCESSOR_ARCHITECTURE = arch === 'arm64' ? 'ARM64' : 'AMD64'
+  }
+  const args = ['-NoProfile', '-NonInteractive', '-File', installer('install.ps1'), '-Site', site, '-Update']
+  const piped = await run(powershell, args, env)
+  assert.ok(piped.error, piped.output)
+  assert.match(piped.output, /\[1\/6\] Fetching the release manifest[\s\S]+\[2\/6\] Preparing the iAgent executable[\s\S]+Package checksum mismatch/)
+  assert.doesNotMatch(piped.output, /100\.0%|\[3\/6\]/)
+  if (!windows) {
+    const interactive = await terminal(powershell, args, env)
+    assert.match(interactive.output, /#+\s+100\.0%/)
+    assert.match(interactive.output, /Package checksum mismatch/)
+  }
+})
+
+test('Unix installer uses CNB mirror without falling back to workbench on mismatch', { skip: windows }, async t => {
+  const { createHash } = await import('node:crypto')
+  const home = await mkdtemp(join(tmpdir(), 'iagent-install-cnb-'))
+  const binary = `agent-${process.platform}-${arch}`
+  const goodPayload = Buffer.from('verified-workbench-binary')
+  const goodHash = createHash('sha256').update(goodPayload).digest('hex')
+  const badCnbPayload = Buffer.from('mismatched-cnb-binary')
+  let cnbHits = 0
+  let siteHits = 0
+  const cnbServer = createServer((req, res) => {
+    cnbHits++
+    if (req.url === '/' + binary) {
+      res.end(badCnbPayload)
+    } else {
+      res.writeHead(404).end()
+    }
+  }).listen(0, '127.0.0.1')
+  const siteServer = createServer((req, res) => {
+    if (req.url === '/install/sha256.txt') {
+      res.end(`${goodHash}  ${binary}\n${checksum}  pi-runtime.tar.gz\n`)
+    } else if (req.url === '/install/' + binary) {
+      siteHits++
+      res.end(goodPayload)
+    } else {
+      res.writeHead(404).end()
+    }
+  }).listen(0, '127.0.0.1')
+  await Promise.all([once(cnbServer, 'listening'), once(siteServer, 'listening')])
+  t.after(async () => {
+    await Promise.all([
+      new Promise(resolve => cnbServer.close(resolve)),
+      new Promise(resolve => siteServer.close(resolve))
+    ])
+    await rm(home, { recursive: true, force: true })
+  })
+  const cnbBase = 'http://127.0.0.1:' + cnbServer.address().port
+  const site = 'http://127.0.0.1:' + siteServer.address().port
+  const loopbackEnv = { ...process.env, HOME: home, XDG_DATA_HOME: home, IAGENT_UPDATE: '1', IAGENT_CNB_BASE: cnbBase }
+  const loopbackResult = await run('sh', [installer('install.sh'), site], loopbackEnv)
+  assert.ok(loopbackResult.error, loopbackResult.output)
+  assert.equal(cnbHits, 0)
+  assert.equal(siteHits, 1)
+
+  const cnbEnv = { ...loopbackEnv, IAGENT_INSTALL_SOURCE: 'cnb' }
+  const cnbResult = await run('sh', [installer('install.sh'), site], cnbEnv)
+  assert.ok(cnbResult.error, cnbResult.output)
+  assert.equal(cnbHits, 1)
+  assert.equal(siteHits, 1)
+  assert.match(cnbResult.output, /安装包校验失败/)
+  assert.doesNotMatch(cnbResult.output, /回退下载/)
+})
+
+test('Unix installer lets the user choose to stop an existing conflicting Agent', { skip: windows }, async t => {
+  const { createHash } = await import('node:crypto')
+  const { chmod, writeFile } = await import('node:fs/promises')
+  const { spawn } = await import('node:child_process')
+  const home = await mkdtemp(join(tmpdir(), 'iagent-install-replace-'))
+  const binary = `agent-${process.platform}-${arch}`
+  // Mock installer binary acting both as setup and fake running old agent.
+  const scriptBin = join(home, 'mock-agent.sh')
+  const marker = join(home, 'agent.running')
+  const agentPayload = Buffer.from(`#!/bin/sh
+if [ "\${1:-}" = "setup" ]; then
+  if [ "\${2:-}" = "-install-root" ] && [ "\${4:-}" = "-stage-runtime" ]; then
+    part=
+    prev=
+    for a in "$@"; do
+      if [ "$prev" = "-stage-runtime" ]; then part=$a; fi
+      if [ "$prev" = "-staging-dir" ]; then sdir=$a; fi
+      prev=$a
+    done
+    : > "$sdir/release/.$part.sha256"
+    exit 0
+  fi
+  if [ -f "${marker}" ]; then
+    echo "本机已有 iAgent Agent 在运行，无法从当前配置确认实例。请使用原系统账号和安装位置" >&2
+    exit 1
+  fi
+  echo "SETUP_SUCCEEDED" >&2
+  exit 0
+fi
+exit 0
+`)
+  await writeFile(scriptBin, agentPayload)
+  await chmod(scriptBin, 0o755)
+  const agentHash = createHash('sha256').update(agentPayload).digest('hex')
+  const fakeNodeDir = join(home, 'node-bin')
+  await mkdir(fakeNodeDir)
+  await writeFile(join(fakeNodeDir, 'node'), `#!/bin/sh
+if [ "\${1:-}" = "-p" ]; then echo "${join(fakeNodeDir, 'node')}"; exit 0; fi
+exit 0
+`)
+  await chmod(join(fakeNodeDir, 'node'), 0o755)
+
+  // Put fake old running agent at a matching .../iagent-browser/releases/old/agent path
+  const oldReleaseDir = join(home, 'iagent-browser', 'releases', 'old')
+  await mkdir(oldReleaseDir, { recursive: true })
+  const oldAgentBin = join(oldReleaseDir, 'agent')
+  await writeFile(oldAgentBin, `#!/bin/sh
+trap 'rm -f "${marker}"; exit 0' TERM
+: > "${marker}"
+while true; do sleep 1; done
+`)
+  await chmod(oldAgentBin, 0o755)
+  const runtimeTgz = join(home, 'runtime.tgz')
+  // Create a valid empty gzipped tar for pi-runtime.tar.gz
+  await new Promise((resolve, reject) => {
+    execFile('tar', ['-czf', runtimeTgz, '-C', fakeNodeDir, 'node'], err => err ? reject(err) : resolve())
+  })
+  const { readFileSync } = await import('node:fs')
+  const runtimeBytes = readFileSync(runtimeTgz)
+  const runtimeHash = createHash('sha256').update(runtimeBytes).digest('hex')
+
+  const server = createServer((req, res) => {
+    if (req.url === '/install/sha256.txt') {
+      res.end(`${agentHash}  ${binary}\n${runtimeHash}  pi-runtime.tar.gz\n`)
+    } else if (req.url === '/install/' + binary) {
+      res.end(agentPayload)
+    } else if (req.url === '/install/pi-runtime.tar.gz') {
+      res.end(runtimeBytes)
+    } else {
+      res.writeHead(404).end()
+    }
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+
+  const child = spawn(oldAgentBin, [], { stdio: 'ignore' })
+  t.after(async () => {
+    try { child.kill('SIGKILL') } catch {}
+    await new Promise(resolve => server.close(resolve))
+    await rm(home, { recursive: true, force: true })
+  })
+  for (let i = 0; i < 30; i++) {
+    try { readFileSync(marker); break } catch {}
+    await new Promise(r => setTimeout(r, 50))
+  }
+
+  const site = 'http://127.0.0.1:' + server.address().port
+  await writeFile(join(fakeNodeDir, 'ps'), '#!/bin/sh\n/bin/ps "$@" | awk \'$1 == ENVIRON["QA_AGENT_PID"]\'\n', { mode: 0o755 })
+  const env = { ...process.env, HOME: home, XDG_DATA_HOME: home, PATH: fakeNodeDir + delimiter + process.env.PATH, IAGENT_UPDATE: '1', IAGENT_INSTALL_SOURCE: 'site', QA_AGENT_PID: String(child.pid) }
+  const nonInteractive = await run('sh', [installer('install.sh'), site], env)
+  assert.ok(nonInteractive.error, nonInteractive.output)
+  assert.match(nonInteractive.output, /IAGENT_REPLACE=1/)
+
+  const replaced = await run('sh', [installer('install.sh'), site], { ...env, IAGENT_REPLACE: '1' })
+  assert.equal(replaced.error, null, replaced.output)
+  assert.match(replaced.output, /SETUP_SUCCEEDED/)
+  assert.match(replaced.output, /iAgent 安装或更新完成/)
+})
+
+test('Linux takeover resolves the service owner by UID and stops its supervisor before the Agent', { skip: windows }, async t => {
+  const { spawn } = await import('node:child_process')
+  const { readFile, writeFile } = await import('node:fs/promises')
+  const home = await mkdtemp(join(tmpdir(), 'iagent-takeover-'))
+  const profile = join(home, '.iagent-browser')
+  const release = join(home, 'releases', 'old')
+  const bin = join(home, 'bin')
+  const order = join(home, 'order')
+  const events = join(home, 'events')
+  await Promise.all([profile, release, bin].map(dir => mkdir(dir, { recursive: true })))
+  const agent = join(release, 'agent')
+  const supervisor = join(profile, 'service-linux')
+  await writeFile(agent, '#!/bin/sh\ntrap \'printf "agent\\n" >> "$QA_ORDER"; exit 0\' TERM\nwhile :; do sleep 1; done\n', { mode: 0o755 })
+  await writeFile(supervisor, '#!/bin/sh\ntrap \'printf "supervisor\\n" >> "$QA_ORDER"; exit 0\' TERM\nwhile :; do sleep 1; done\n', { mode: 0o755 })
+  const env = { ...process.env, HOME: home, QA_ORDER: order, QA_EVENTS: events, PATH: bin + delimiter + process.env.PATH }
+  const children = [agent, supervisor].map(file => spawn(file, [], { stdio: 'ignore', env }))
+  t.after(async () => {
+    for (const child of children) child.kill('SIGKILL')
+    await rm(home, { recursive: true, force: true })
+  })
+  const mocks = {
+    id: 'case "$*" in -u) printf "0\\n";; "-nu 1234") printf "iagent-device\\n";; *) exit 1;; esac',
+    ps: '/bin/ps "$@" | awk \'$1 == ENVIRON["QA_AGENT"] || $1 == ENVIRON["QA_SERVICE"] { $2 = 1234; print }\'',
+    systemctl: 'printf "systemctl %s\\n" "$*" >> "$QA_EVENTS"; exit 1',
+    runuser: 'printf "runuser %s\\n" "$*" >> "$QA_EVENTS"; case "$4" in env) exit 1;; esac',
+    installer: 'test "$3" = "$HOME" && test "$4" = -check-idle && test "$(cat "$QA_ORDER")" = "$(printf "supervisor\\nagent")"',
+  }
+  for (const [name, script] of Object.entries(mocks)) {
+    await writeFile(join(bin, name), '#!/bin/sh\n' + script + '\n', { mode: 0o755 })
+  }
+  const install = await readFile(installer('install.sh'), 'utf8')
+  const functions = install.slice(install.indexOf('find_running_agents()'), install.indexOf('\nif ! run_setup'))
+  const script = functions + '\nos=linux; base=$HOME; installer=installer\nstop_running_agents "$(find_running_agents)"'
+  const result = await run('sh', ['-ec', script], {
+    ...env, QA_AGENT: String(children[0].pid), QA_SERVICE: String(children[1].pid),
+  })
+  assert.equal(result.error, null, result.output)
+  assert.equal(await readFile(order, 'utf8'), 'supervisor\nagent\n')
+  const actions = await readFile(events, 'utf8')
+  assert.match(actions, /--machine=iagent-device@\.host disable --now iagent-agent\.service/)
+  assert.match(actions, /runuser -u iagent-device -- env XDG_RUNTIME_DIR=\/run\/user\/1234 DBUS_SESSION_BUS_ADDRESS=unix:path=\/run\/user\/1234\/bus/)
+  assert.match(actions, /runuser -u iagent-device -- sh -c/)
+})
+
+test('Relay upgrade preserves enrollment and rolls back on restart failure; partial enrollment can be removed', { skip: windows }, async t => {
+  const { createHash } = await import('node:crypto')
+  const { readFile, writeFile, stat } = await import('node:fs/promises')
+  const home = await mkdtemp(join(tmpdir(), 'iagent-relay-install-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const state = join(home, 'state', '17881')
+  const config = join(home, 'config', 'instances', '17881')
+  const mockbin = join(home, 'mocks')
+  const binary = join(home, 'relay')
+  await Promise.all([state, config, mockbin, join(home, 'units')].map(dir => mkdir(dir, { recursive: true })))
+  await writeFile(join(home, 'config', 'created-uid'), '1234\n')
+  await writeFile(join(config, 'service'), 'https://control.example 17881\n')
+  await writeFile(join(state, 'relay.id'), 'existing-relay')
+  await writeFile(binary, 'previous')
+  await writeFile(join(home, 'download'), 'new')
+  const hash = createHash('sha256').update('new').digest('hex')
+  await writeFile(join(home, 'sha256.txt'), hash + '  agent-linux-amd64\n')
+  const mocks = {
+    id: 'if [ "$#" -eq 1 ]; then echo 0; else echo 1234; fi',
+    uname: 'if [ "$1" = -s ]; then echo Linux; else echo x86_64; fi',
+    getent: ':', flock: ':', ss: ':', useradd: 'exit 1', userdel: ':', runuser: 'exit 1',
+    install: 'if [ "$1" = -d ]; then for dir do :; done; mkdir -p "$dir"; else exec /usr/bin/install "$@"; fi',
+    curl: 'while [ "$#" -gt 0 ]; do case "$1" in -o) shift; dest=$1;; https://*) src=$1;; esac; shift; done\n' +
+      'case "$src" in */sha256.txt) cp "$HOME/sha256.txt" "$dest";; *) cp "$HOME/download" "$dest";; esac',
+    sha256sum: 'read -r hash file\nnode -e \'const [hash,file]=process.argv.slice(1); const data=require("node:fs").readFileSync(file); process.exitCode=+ (require("node:crypto").createHash("sha256").update(data).digest("hex")!==hash)\' "$hash" "$file"',
+    systemctl: `case "$1" in
+      is-active) test "\${QA_LOAD:-active}" = active;;
+      restart) test "\${QA_FAIL_RESTART:-0}" = 0 || test "$(cat "$HOME/relay")" = previous;;
+      disable) exit 1;;
+      show) if [ "$#" -gt 2 ]; then printf '%s\\n' "\${QA_LOAD:-loaded}"; fi;;
+    esac`,
+  }
+  for (const [file, body] of Object.entries(mocks)) await writeFile(join(mockbin, file), '#!/bin/sh\n' + body + '\n', { mode: 0o755 })
+  const scripts = {}
+  for (const name of ['relay-install.sh', 'relay-uninstall.sh']) {
+    const source = await readFile(installer(name), 'utf8')
+    scripts[name] = join(home, name)
+    await writeFile(scripts[name], source
+      .replace('/var/lib/iagent-relay', join(home, 'state'))
+      .replace('/etc/iagent-relay', join(home, 'config'))
+      .replaceAll('/etc/systemd/system', join(home, 'units'))
+      .replace('/usr/local/bin/iagent-relay', binary)
+      .replace('/run/lock/iagent-relay-install.lock', join(home, 'fixture.lock')))
+  }
+  const env = { ...process.env, HOME: home, PATH: mockbin + delimiter + process.env.PATH, IAGENT_RELAY_KEY: 'iar_' + 'a'.repeat(43) }
+  const args = [scripts['relay-install.sh'], 'https://control.example', '17881']
+  const failed = await run('sh', args, { ...env, QA_FAIL_RESTART: '1' })
+  assert.match(failed.output, /Relay upgrade failed/)
+  assert.equal(await readFile(binary, 'utf8'), 'previous')
+
+  const upgraded = await run('sh', args, env)
+  assert.equal(upgraded.error, null, upgraded.output)
+  assert.equal(await readFile(binary, 'utf8'), 'new')
+  assert.equal(await readFile(join(state, 'relay.id'), 'utf8'), 'existing-relay')
+
+  const remove = [scripts['relay-uninstall.sh'], 'existing-relay', '17881']
+  const stillLoaded = await run('sh', remove, { ...env, QA_LOAD: 'loaded' })
+  assert.match(stillLoaded.output, /Could not stop/)
+  await stat(state)
+  const missing = await run('sh', remove, { ...env, QA_LOAD: 'not-found' })
+  assert.equal(missing.error, null, missing.output)
+  await assert.rejects(stat(state), { code: 'ENOENT' })
+})

@@ -1,0 +1,190 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+type agentRelayAddress struct {
+	ID        string `json:"id"`
+	Host      string `json:"host"`
+	Port      int    `json:"port"`
+	PublicURL string `json:"public_url"`
+	TLSPin    string `json:"tls_pin"`
+}
+
+type relayCandidate struct {
+	id, address string
+	rtt         time.Duration
+	client      *http.Client
+}
+
+func (r agentRelayAddress) candidate() (relayCandidate, error) {
+	c := relayCandidate{id: r.ID}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if r.PublicURL != "" {
+		public, err := url.Parse(r.PublicURL)
+		if err != nil || public.Scheme != "https" || public.Hostname() == "" || strings.HasSuffix(public.Host, ":") || public.User != nil ||
+			(public.Path != "" && public.Path != "/") || public.ForceQuery || public.RawQuery != "" || strings.Contains(r.PublicURL, "#") {
+			return c, errors.New("invalid Relay public URL")
+		}
+		c.address = "wss://" + public.Host + "/wire"
+	} else {
+		ip := net.ParseIP(r.Host)
+		value, ok := strings.CutPrefix(r.TLSPin, "sha256//")
+		pin, err := base64.StdEncoding.Strict().DecodeString(value)
+		if ip == nil || r.Port < 1 || r.Port > 65535 || !ok || err != nil || len(pin) != sha256.Size {
+			return c, errors.New("invalid Relay address or TLS pin")
+		}
+		c.address = "wss://" + net.JoinHostPort(ip.String(), strconv.Itoa(r.Port)) + "/wire"
+		tr.TLSClientConfig.InsecureSkipVerify = true
+		tr.TLSClientConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return errors.New("Relay certificate missing")
+			}
+			leaf := state.PeerCertificates[0]
+			digest := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+			now := time.Now()
+			if subtle.ConstantTimeCompare(pin, digest[:]) != 1 || now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+				return errors.New("Relay certificate pin or validity mismatch")
+			}
+			return nil
+		}
+	}
+	c.client = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return c, nil
+}
+
+func (c *relayCandidate) measure(ctx context.Context) bool {
+	ctx, done := context.WithTimeout(ctx, 3*time.Second)
+	defer done()
+	start := time.Now()
+	conn, resp, err := websocket.Dial(ctx, c.address, &websocket.DialOptions{HTTPClient: c.client, HTTPHeader: http.Header{"X-Iagent-Relay-Probe": {"1"}}})
+	if err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return false
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(128)
+	_, raw, err := conn.Read(ctx)
+	var p packet
+	if err != nil || json.Unmarshal(raw, &p) != nil || p.Kind != "probe" {
+		return false
+	}
+	c.rtt = time.Since(start)
+	return true
+}
+
+func (a *agent) relayCandidates(ctx context.Context, previous string) ([]relayCandidate, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.web+controlCodingPath+"relays", nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := a.webClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	var nodes []agentRelayAddress
+	err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&nodes)
+	res.Body.Close()
+	if err != nil || res.StatusCode != http.StatusOK {
+		return nil, errors.New("无法发现 Relay 节点")
+	}
+
+	var wg sync.WaitGroup
+	probes := make(chan relayCandidate, len(nodes))
+	pending := make(chan agentRelayAddress, len(nodes))
+	for _, r := range nodes {
+		pending <- r
+	}
+	close(pending)
+	for range min(8, len(nodes)) {
+		wg.Go(func() {
+			for r := range pending {
+				if ctx.Err() != nil {
+					return
+				}
+				c, err := r.candidate()
+				if err != nil {
+					continue
+				}
+				if c.measure(ctx) {
+					probes <- c
+				} else {
+					c.client.CloseIdleConnections()
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(probes)
+	healthy := make([]relayCandidate, 0, len(probes))
+	for c := range probes {
+		healthy = append(healthy, c)
+	}
+	sort.Slice(healthy, func(i, j int) bool {
+		x, y := healthy[i], healthy[j]
+		if (x.id == previous) != (y.id == previous) {
+			return y.id == previous
+		}
+		if x.rtt == y.rtt {
+			return x.id < y.id
+		}
+		return x.rtt < y.rtt
+	})
+	return healthy, nil
+}
+
+func (a *agent) relayUplink(previous *string) error {
+	ctx, done := context.WithTimeout(a.ctx, 8*time.Second)
+	candidates, err := a.relayCandidates(ctx, *previous)
+	done()
+	if err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		defer c.client.CloseIdleConnections()
+	}
+	var registrationErr error
+	for _, c := range candidates {
+		if a.ctx.Err() != nil {
+			return a.ctx.Err()
+		}
+		ready := false
+		err = a.uplinkTo(c.address, c.client, func() {
+			ready = true
+			*previous = c.id
+		})
+		if ready {
+			return err
+		}
+		if err != nil {
+			registrationErr = fmt.Errorf("Relay %s: %w", c.id, err)
+		}
+	}
+	if registrationErr != nil {
+		return registrationErr
+	}
+	return errors.New("没有可连接的 Relay 节点")
+}

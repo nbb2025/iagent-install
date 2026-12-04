@@ -1,0 +1,1149 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/pion/webrtc/v4"
+)
+
+type agent struct {
+	catalog                         catalogCache
+	activityRevision                uint64
+	sessionRuns                     map[string]string
+	engine                          string
+	control                         *agentControl
+	projects                        *workspaces
+	workMu                          sync.Mutex
+	gitLockOnce                     sync.Once
+	gitLock                         chan struct{}
+	proposals                       map[string]*proposal
+	sessionGrants                   map[string]map[string]bool
+	receipts                        map[string]approvalReceipt
+	prunedReceipts                  time.Time
+	latestHistory                   historyReads
+	terminals                       map[string]*workTerminal
+	terminalGrace                   time.Duration
+	terminalPaused                  map[string]bool
+	pi                              *piBridge
+	ctx                             context.Context
+	store                           *store
+	api                             *upstream
+	webClient                       *http.Client
+	multiRelay                      bool
+	upgradeMu                       sync.Mutex
+	id, name, web, connectURL, stun string
+	origins                         map[string]bool
+	mu                              sync.Mutex
+	owner                           int64
+	bindingUntil                    time.Time
+	link                            *socket
+	peers                           map[string]*peer
+}
+
+func (a *agent) lockGit(ctx context.Context) (func(), error) {
+	a.gitLockOnce.Do(func() { a.gitLock = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case a.gitLock <- struct{}{}:
+	}
+	unlock := func() { <-a.gitLock }
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func (a *agent) local(w http.ResponseWriter, r *http.Request) {
+	host, _, _ := net.SplitHostPort(r.Host)
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		http.Error(w, "loopback host required", 403)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/_iagent/") {
+		w.Header().Set("Cache-Control", "no-store")
+		a.controlRequest(w, r)
+		return
+	}
+	origin := r.Header.Get("Origin")
+	if origin != "" && !a.origins[origin] {
+		http.Error(w, "origin rejected", 403)
+		return
+	}
+	if origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+		w.Header().Set("Access-Control-Allow-Private-Network", "true")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if r.Method == "OPTIONS" {
+		w.WriteHeader(204)
+		return
+	}
+	switch {
+	case r.URL.Path == "/" && r.Method == "GET":
+		http.Redirect(w, r, a.web+"/", http.StatusFound)
+	case r.URL.Path == "/presence" && r.Method == "GET":
+		a.mu.Lock()
+		online := a.link != nil
+		a.mu.Unlock()
+		jsonReply(w, 200, map[string]any{"id": a.id, "name": a.name, "online": online, "workspaceVersion": 2})
+	case r.URL.Path == "/local" && r.Method == "GET" && a.origins[origin]:
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		s := wrap(c)
+		defer s.close()
+		hello, err := s.first(r.Context())
+		if err != nil || hello.Kind != "client" || hello.Device != a.id {
+			return
+		}
+		p, e := a.newPeer(randomID(16), hello.Pub, s, true)
+		if e != nil {
+			return
+		}
+		defer p.close()
+		if s.send(packet{Kind: "ready"}) != nil {
+			return
+		}
+		for {
+			frame, e := s.read(p.ctx)
+			if e != nil || frame.Kind != "box" || !p.fromSocket(frame.Body) {
+				return
+			}
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+func (a *agent) runUplink() {
+	delay := time.Second
+	var previousRelay string
+	for a.ctx.Err() == nil {
+		started := time.Now()
+		var err error
+		if a.multiRelay {
+			err = a.relayUplink(&previousRelay)
+		} else {
+			err = a.uplink()
+		}
+		if a.ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) > 10*time.Second {
+			delay = time.Second
+		}
+		if err != nil {
+			log.Printf("设备信令连接中断，将重新连接: %v", err)
+		}
+		select {
+		case <-time.After(delay + time.Duration(rand.Int64N(int64(delay/4)))):
+		case <-a.ctx.Done():
+			return
+		}
+		delay = min(delay*2, 8*time.Second)
+	}
+}
+func (a *agent) uplink() error {
+	address, _ := url.Parse(a.connectURL)
+	if address.Scheme == "https" {
+		address.Scheme = "wss"
+	} else {
+		address.Scheme = "ws"
+	}
+	address.Path = "/wire"
+	return a.uplinkTo(address.String(), a.webClient, nil)
+}
+
+func (a *agent) uplinkTo(address string, client *http.Client, ready func()) error {
+	ctx, done := context.WithTimeout(a.ctx, 10*time.Second)
+	c, resp, err := websocket.Dial(ctx, address, &websocket.DialOptions{HTTPClient: client})
+	done()
+	if err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	s := wrap(c)
+	defer s.close()
+	a.mu.Lock()
+	owner := a.owner
+	a.mu.Unlock()
+	if err = s.send(packet{Kind: "agent", Device: a.id, Name: a.name, Owner: owner, RemoteRevoke: true, Installation: runningInstallation()}); err != nil {
+		return err
+	}
+	challenge, err := s.first(a.ctx)
+	if err != nil {
+		return fmt.Errorf("等待 Relay 注册质询: %w", err)
+	}
+	if challenge.Kind != "challenge" {
+		return errors.New("注册握手失败")
+	}
+	k, err := keysFor(a.store.identity, challenge.Pub, "registration", false)
+	if err != nil {
+		return err
+	}
+	raw, err := b64.DecodeString(challenge.Body)
+	if err != nil {
+		return err
+	}
+	answer, err := k.open(raw)
+	if err != nil {
+		return err
+	}
+	if err = s.send(packet{Kind: "proof", Body: string(answer)}); err != nil {
+		return err
+	}
+	reply, err := s.first(a.ctx)
+	if err == nil && reply.Kind == "revoked" {
+		a.revokePeers()
+		return errors.New("设备绑定已解除")
+	}
+	if err != nil {
+		return fmt.Errorf("等待设备注册确认: %w", err)
+	}
+	if reply.Kind != "ready" {
+		return errors.New("设备注册失败")
+	}
+	liveCtx, cancelHeartbeat := context.WithCancel(a.ctx)
+	defer cancelHeartbeat()
+	go s.heartbeat(liveCtx)
+	a.mu.Lock()
+	a.link = s
+	if ready != nil {
+		ready()
+	}
+	a.bindingUntil = time.Time{}
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		if a.link == s {
+			a.link = nil
+			// Keep direct sessions alive across a transient signaling outage, then fail closed.
+			until := time.Now().Add(time.Minute)
+			a.bindingUntil = until
+			time.AfterFunc(time.Until(until), func() { a.expireBinding(until) })
+		}
+		var list []*peer
+		for _, p := range a.peers {
+			if p.signal == s {
+				list = append(list, p)
+			}
+		}
+		a.mu.Unlock()
+		for _, p := range list {
+			p.signalGone()
+		}
+	}()
+	for {
+		frame, e := s.read(a.ctx)
+		if e != nil {
+			return e
+		}
+		switch frame.Kind {
+		case "revoked":
+			a.revokePeers()
+			return nil
+		case "join":
+			_, _ = a.newPeer(frame.Peer, frame.Pub, s, false)
+		case "box", "leave":
+			a.mu.Lock()
+			p := a.peers[frame.Peer]
+			a.mu.Unlock()
+			if p != nil && p.signal == s {
+				if frame.Kind == "leave" {
+					p.signalGone()
+				} else if !p.fromSocket(frame.Body) {
+					p.close()
+				}
+			}
+		}
+	}
+}
+
+// A newer successful registration supersedes an old disconnect timer.
+func (a *agent) expireBinding(until time.Time) {
+	a.mu.Lock()
+	if a.link != nil || a.bindingUntil != until {
+		a.mu.Unlock()
+		return
+	}
+	a.bindingUntil = time.Time{}
+	peers := make([]*peer, 0, len(a.peers))
+	for _, p := range a.peers {
+		peers = append(peers, p)
+	}
+	a.mu.Unlock()
+	for _, p := range peers {
+		p.close()
+	}
+}
+
+func (a *agent) revokePeers() {
+	a.mu.Lock()
+	a.link = nil
+	a.bindingUntil = time.Time{}
+	peers := make([]*peer, 0, len(a.peers))
+	for _, p := range a.peers {
+		peers = append(peers, p)
+	}
+	a.mu.Unlock()
+	for _, p := range peers {
+		p.close()
+	}
+}
+
+func (a *agent) changed() {
+	a.latestHistory.invalidate("")
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, p := range a.peers {
+		p.queueUpdate()
+	}
+}
+
+func (a *agent) stateChanged() {
+	a.broadcast(workEvent{Event: "state.changed"})
+	a.changed()
+}
+
+type messageAttachment struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	MIME string `json:"mime"`
+	Data string `json:"data"`
+}
+
+type rpc struct {
+	Attachments          []messageAttachment `json:"attachments,omitempty"`
+	receivedAt           int64
+	acceptedRoute        bool
+	Run                  map[string]any           `json:"run"`
+	Project              string                   `json:"project"`
+	Path                 string                   `json:"path"`
+	Target               string                   `json:"target"`
+	Version              string                   `json:"version"`
+	Name                 string                   `json:"name"`
+	Command              string                   `json:"command"`
+	ScriptName           string                   `json:"scriptName"`
+	Force                bool                     `json:"force"`
+	Terminal             string                   `json:"terminal"`
+	Decision             string                   `json:"decision"`
+	Allow                bool                     `json:"allow"`
+	Rows                 int                      `json:"rows"`
+	Cols                 int                      `json:"cols"`
+	Offset               int64                    `json:"offset"`
+	ID                   string                   `json:"id"`
+	Op                   string                   `json:"op"`
+	Token                string                   `json:"token"`
+	ActivateSocket       bool                     `json:"activateSocket"`
+	Stage                string                   `json:"stage"`
+	SDP                  string                   `json:"sdp"`
+	Negotiation          string                   `json:"negotiation"`
+	Candidate            *webrtc.ICECandidateInit `json:"candidate"`
+	Chat                 string                   `json:"chat"`
+	Subscription         string                   `json:"subscription"`
+	HistoryDigestVersion int                      `json:"digestVersion"`
+	Turn                 string                   `json:"turn"`
+	Text                 string                   `json:"text"`
+	Model                string                   `json:"model"`
+	Group                int64                    `json:"group"`
+	Before               int64                    `json:"before"`
+}
+type streamDelta struct {
+	Event   string `json:"event"`
+	Chat    string `json:"chat"`
+	Turn    string `json:"turn"`
+	Model   string `json:"model"`
+	Offset  int    `json:"offset"`
+	Text    string `json:"text"`
+	Created int64  `json:"created"`
+}
+
+func (a *agent) delta(d streamDelta) {
+	a.latestHistory.invalidate(d.Chat)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, p := range a.peers {
+		p.mu.Lock()
+		view := p.history
+		subscribed := p.active != "" && p.viewChat == d.Chat
+		p.mu.Unlock()
+		if view != nil {
+			if view.chat == d.Chat {
+				p.queueUpdate()
+			}
+			continue
+		}
+		if !subscribed {
+			continue
+		}
+		select {
+		case p.deltas <- d:
+		default:
+			p.queueUpdate()
+		}
+	}
+}
+
+type incoming struct {
+	data  []byte
+	route string
+}
+type queuedRPC struct {
+	request rpc
+	route   string
+}
+
+type peer struct {
+	ops            chan queuedRPC
+	readOps        chan queuedRPC
+	catalogOps     chan queuedRPC
+	controls       chan queuedRPC
+	transportOps   chan queuedRPC
+	notices        chan workEvent
+	events         chan workEvent
+	missed         chan struct{}
+	a              *agent
+	id             string
+	keys           channelKeys
+	signal         *socket
+	local          bool
+	ctx            context.Context
+	cancel         context.CancelFunc
+	stop           sync.Once
+	incoming       chan incoming
+	updates        chan struct{}
+	deltas         chan streamDelta
+	viewChat       string
+	history        *historyWatch
+	mu             sync.Mutex
+	authMu         sync.Mutex
+	rtc            *rtcLink
+	active         string
+	signalLost     bool
+	relayActivated bool
+	token          string
+	user           int64
+	validated      time.Time
+}
+
+func (a *agent) newPeer(id, pub string, s *socket, local bool) (*peer, error) {
+	keys, e := keysFor(a.store.identity, pub, "workspace", false)
+	if e != nil {
+		return nil, e
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	p := &peer{a: a, id: id, keys: keys, signal: s, local: local, ctx: ctx, cancel: cancel, incoming: make(chan incoming, 24), updates: make(chan struct{}, 1), deltas: make(chan streamDelta, 24)}
+	p.events = make(chan workEvent, 32)
+	p.notices = make(chan workEvent, 32)
+	p.ops = make(chan queuedRPC, 32)
+	p.readOps = make(chan queuedRPC, 32)
+	p.controls = make(chan queuedRPC, 8)
+	p.transportOps = make(chan queuedRPC, 64)
+	p.catalogOps = make(chan queuedRPC, 4)
+	p.missed = make(chan struct{}, 1)
+	a.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		a.mu.Unlock()
+		cancel()
+		return nil, err
+	}
+	if a.link == nil && !time.Now().Before(a.bindingUntil) {
+		a.mu.Unlock()
+		cancel()
+		return nil, errors.New("请先确认设备绑定")
+	}
+	previous := a.peers[id]
+	a.peers[id] = p
+	a.mu.Unlock()
+	if previous != nil {
+		previous.close()
+	}
+	go p.process()
+	go p.respond(p.ops)
+	for range 4 {
+		go p.respond(p.readOps)
+	}
+	go p.respond(p.controls)
+	go p.respond(p.transportOps)
+	go p.respond(p.catalogOps)
+	go p.controlNotices()
+	go p.notifications()
+	return p, nil
+}
+func (p *peer) signalGone() {
+	p.mu.Lock()
+	p.signalLost = true
+	direct := p.active == "rtc" && p.rtc != nil
+	p.mu.Unlock()
+	if !direct {
+		p.close()
+	}
+}
+
+func (p *peer) close() {
+	p.stop.Do(func() {
+		p.cancel()
+		p.a.mu.Lock()
+		if p.a.peers[p.id] == p {
+			delete(p.a.peers, p.id)
+		}
+		p.a.mu.Unlock()
+		p.detachTerminals()
+		p.mu.Lock()
+		link := p.rtc
+		p.rtc = nil
+		p.mu.Unlock()
+		if link != nil {
+			link.close()
+		}
+		if p.local {
+			p.signal.close()
+		}
+	})
+}
+func (p *peer) fromSocket(body string) bool {
+	raw, e := b64.DecodeString(body)
+	if e != nil {
+		return false
+	}
+	return p.enqueue(raw, p.socketRoute())
+}
+func (p *peer) socketRoute() string {
+	if p.local {
+		return "loopback"
+	}
+	return "relay"
+}
+func (p *peer) enqueue(data []byte, route string) bool {
+	select {
+	case p.incoming <- incoming{data, route}:
+		return true
+	case <-p.ctx.Done():
+		return false
+	default:
+		return false
+	}
+}
+func (p *peer) send(route string, value any) error {
+	return p.sendValue(route, value, true)
+}
+
+// Only responses and notifications can travel back over a surviving path.
+// Route activation and signaling must prove the specific transport they use.
+func (p *peer) sendValue(route string, value any, fallback bool) error {
+	plain, err := pack(value)
+	if err != nil {
+		return err
+	}
+	data := p.keys.seal(plain)
+	p.mu.Lock()
+	link := p.rtc
+	p.mu.Unlock()
+	sendSignal := func() error {
+		return p.signal.sendBox(p.id, data)
+	}
+	if route == "rtc" {
+		err := errors.New("直连已断开")
+		if link != nil {
+			err = link.send(p.ctx, data)
+			if err == nil {
+				return nil
+			}
+			p.rtcGone(link)
+		}
+		p.mu.Lock()
+		useRelay := fallback && p.relayActivated && !p.signalLost && p.active == "relay"
+		p.mu.Unlock()
+		if useRelay {
+			return sendSignal()
+		}
+		return err
+	}
+	err = sendSignal()
+	if err != nil && !errors.Is(err, errWireLimit) && fallback && link != nil && link.negotiation != "" {
+		p.mu.Lock()
+		useDirect := p.rtc == link && p.active == "rtc"
+		p.mu.Unlock()
+		if useDirect {
+			return link.send(p.ctx, data)
+		}
+	}
+	return err
+}
+func (p *peer) queueUpdate() {
+	select {
+	case p.updates <- struct{}{}:
+	default:
+	}
+}
+
+func (p *peer) notifications() {
+	var historyTick <-chan time.Time
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case e := <-p.events:
+			p.mu.Lock()
+			route := p.active
+			p.mu.Unlock()
+			if route != "" {
+				if e.Activity != nil && p.revalidate() != nil {
+					continue
+				}
+				_ = p.send(route, e)
+			}
+		case <-p.missed:
+			p.mu.Lock()
+			route := p.active
+			p.mu.Unlock()
+			if route != "" {
+				_ = p.send(route, workEvent{Event: "invalidate"})
+			}
+		case d := <-p.deltas:
+			p.mu.Lock()
+			route, chat, view := p.active, p.viewChat, p.history
+			p.mu.Unlock()
+			if route != "" && view == nil && chat == d.Chat {
+				_ = p.send(route, d)
+			}
+		case <-p.updates:
+			p.mu.Lock()
+			route, view := p.active, p.history
+			p.mu.Unlock()
+			if route != "" {
+				if view == nil {
+					_ = p.send(route, map[string]string{"event": "changed"})
+				} else if historyTick == nil {
+					historyTick = time.After(historyUpdateInterval)
+				}
+			}
+		case <-historyTick:
+			historyTick = nil
+			p.sendHistoryUpdate()
+		}
+	}
+}
+func (a *agent) broadcast(e workEvent) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, p := range a.peers {
+		p.queueWorkEvent(e)
+	}
+}
+
+func (p *peer) queueWorkEvent(e workEvent) {
+	target := p.events
+	if e.Receipt != nil || e.Timing != nil {
+		target = p.notices
+	}
+	select {
+	case target <- e:
+	default:
+		select {
+		case p.missed <- struct{}{}:
+		default:
+		}
+	}
+}
+func (p *peer) process() {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case frame := <-p.incoming:
+			raw, e := p.keys.open(frame.data)
+			if e != nil {
+				p.close()
+				return
+			}
+			var q rpc
+			if unpack(raw, &q) != nil || q.ID == "" || len(q.ID) > 100 {
+				p.close()
+				return
+			}
+			q.receivedAt = time.Now().UnixMilli()
+			p.mu.Lock()
+			q.acceptedRoute = p.active == frame.route
+			p.mu.Unlock()
+			target := p.ops
+			switch q.Op {
+			case "offer", "ice.candidate", "activate", "route.barrier":
+				target = p.transportOps
+			case "command.decide", "diagnostics.ping":
+				target = p.controls
+			case "models.sync", "models":
+				target = p.catalogOps
+			case "agent.upgrade":
+				// Downloads can run while the peer continues to use the workspace.
+				target = p.readOps
+			case "state", "run.get", "files.list", "files.read", "git.status", "git.diff",
+				"worktree.list", "worktree.mergePreview", "git.branches", "git.prStatus", "scripts.list",
+				"session.queueState", "session.overview", "session.search", "session.message", "session.locate",
+				"extensions.list", "extensions.loaded", "projects.browse", "chat.attachment":
+				target = p.readOps
+			}
+			select {
+			case target <- queuedRPC{q, frame.route}:
+			case <-p.ctx.Done():
+				return
+			default:
+				p.close()
+				return
+			}
+		}
+	}
+}
+
+func (p *peer) controlNotices() {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case e := <-p.notices:
+			p.mu.Lock()
+			route, chat := p.active, p.viewChat
+			if p.history != nil {
+				chat = p.history.chat
+			}
+			p.mu.Unlock()
+			if route == "" || (e.Receipt != nil && e.Receipt.Chat != chat) || (e.Timing != nil && e.Timing.Chat != chat) {
+				continue
+			}
+			if p.revalidate() == nil {
+				_ = p.send(route, e)
+			}
+		}
+	}
+}
+
+func (p *peer) respond(requests <-chan queuedRPC) {
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case request := <-requests:
+			q := request.request
+			value, e := p.call(q, request.route)
+			reply := map[string]any{"id": q.ID}
+			if e != nil {
+				reply["error"] = e.Error()
+			} else {
+				reply["value"] = value
+			}
+			negotiating := q.Op == "offer" || q.Op == "ice.candidate" || q.Op == "activate" || q.Op == "authorize" || q.Op == "route.barrier"
+			sendErr := p.sendValue(request.route, reply, !negotiating)
+			if upgrade, ok := value.(agentUpgradeReply); ok && upgrade.handoff != nil {
+				go p.a.finishUpgrade(upgrade.handoff, sendErr)
+			}
+			if errors.Is(sendErr, errWireLimit) {
+				value = nil
+				sendErr = p.sendValue(request.route, map[string]any{"id": q.ID, "error": "设备响应过大，无法通过中继传输"}, !negotiating)
+			}
+			if q.Op == "history.watch" {
+				if sendErr != nil {
+					p.disconnectHistoryPeer()
+					return
+				}
+				if watch, ok := value.(historyWatchResponse); ok {
+					p.startHistoryWatch(q.Chat, watch)
+				}
+			}
+		}
+	}
+}
+
+type modelAccount struct {
+	user  int64
+	token string
+}
+
+func (p *peer) modelAccount() modelAccount {
+	p.authMu.Lock()
+	defer p.authMu.Unlock()
+	return modelAccount{user: p.user, token: p.token}
+}
+
+func (p *peer) revalidate() error {
+	p.authMu.Lock()
+	defer p.authMu.Unlock()
+	if p.user == 0 {
+		return errors.New("请先绑定并登录设备")
+	}
+	if time.Since(p.validated) <= 2*time.Minute {
+		return nil
+	}
+	u, err := p.a.api.who(p.ctx, p.token)
+	if err != nil || u.ID != p.user {
+		return errors.New("登录已失效，请重新连接设备")
+	}
+	p.validated = time.Now()
+	return nil
+}
+
+func (p *peer) call(q rpc, route string) (any, error) {
+	if err := p.ctx.Err(); err != nil {
+		return nil, err
+	}
+	a := p.a
+	if q.Op == "authorize" {
+		if q.ActivateSocket && route != p.socketRoute() {
+			return nil, errors.New("设备连接与请求线路不匹配")
+		}
+		u, err := a.api.who(p.ctx, q.Token)
+		if err != nil {
+			return nil, err
+		}
+		if u.ID != a.owner {
+			return nil, errors.New("这台设备属于其他账号")
+		}
+		reply := map[string]any{"id": a.id, "name": a.name, "parallelRTC": 1}
+		p.authMu.Lock()
+		defer p.authMu.Unlock()
+		if q.ActivateSocket {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			firstAuth := p.user == 0 && p.active == ""
+			if p.signalLost || p.ctx.Err() != nil || (!firstAuth && p.active != route) {
+				return nil, errors.New("设备连接已切换")
+			}
+			p.active = route
+			p.relayActivated = route == "relay"
+			reply["route"] = route
+		}
+		p.user = u.ID
+		p.token = q.Token
+		p.validated = time.Now()
+		return reply, nil
+	}
+	if err := p.revalidate(); err != nil {
+		return nil, err
+	}
+	if q.Op == "route.barrier" {
+		p.mu.Lock()
+		ready := route == "relay" && p.active == route && !p.signalLost
+		p.mu.Unlock()
+		if !ready {
+			return nil, errors.New("中继尚未就绪")
+		}
+		// The serial socket reader and process loop have queued every earlier
+		// request from this socket and recorded its authorized ingress route.
+		return true, nil
+	}
+	if q.Op == "offer" && route == "relay" {
+		return p.offer(q.Stage, q.SDP, q.Negotiation)
+	}
+	if q.Op == "ice.candidate" && route == "relay" {
+		return nil, p.addCandidate(q.Negotiation, q.Candidate)
+	}
+	if q.Op == "activate" {
+		label := route
+		candidates := ""
+		var link *rtcLink
+		if route == "rtc" {
+			p.mu.Lock()
+			link = p.rtc
+			p.mu.Unlock()
+			if link == nil {
+				return nil, errors.New("直连已断开")
+			}
+			label = link.route()
+			pair, err := link.pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+			if err == nil && pair != nil {
+				candidates = pair.Remote.Typ.String() + " ↔ " + pair.Local.Typ.String()
+			}
+			if link.stage == "lan" && label != "lan" {
+				return nil, errors.New("本轮未建立局域网连接")
+			}
+		}
+		p.mu.Lock()
+		if route == "rtc" && p.rtc != link {
+			p.mu.Unlock()
+			return nil, errors.New("直连已断开")
+		}
+		if route == "relay" {
+			if p.signalLost {
+				p.mu.Unlock()
+				return nil, errors.New("中继已断开")
+			}
+			p.relayActivated = true
+		}
+		p.active = route
+		p.mu.Unlock()
+		p.queueUpdate()
+		return map[string]string{"route": label, "candidates": candidates}, nil
+	}
+	p.mu.Lock()
+	active := p.active
+	p.mu.Unlock()
+	if !q.acceptedRoute && (active == "" || active != route) {
+		return nil, errors.New("工作区连接尚未就绪")
+	}
+	if (strings.HasPrefix(q.Op, "session.") && q.Op != "session.compact" && q.Op != "session.deliver") || strings.HasPrefix(q.Op, "sessions.") || strings.HasPrefix(q.Op, "extensions.") {
+		return p.managementRPC(q)
+	}
+	switch q.Op {
+	case "git.status", "git.diff", "git.stage", "git.unstage", "git.commit", "git.branches", "git.checkout", "git.prStatus",
+		"worktree.list", "worktree.create", "worktree.remove", "worktree.mergePreview", "worktree.merge", "scripts.list":
+		pr, err := a.projects.project(q.Project)
+		if err != nil {
+			return nil, err
+		}
+		switch q.Op {
+		case "git.status", "git.diff":
+			return gitReviewRPC(p.ctx, pr, q, a.projects.nestedManagedWorktrees(pr.Path)...)
+		case "git.stage", "git.unstage", "git.commit":
+			return a.gitWriteRPC(p.ctx, pr, q)
+		case "git.branches":
+			return gitBranchesRPC(p.ctx, pr)
+		case "git.checkout":
+			return a.gitCheckoutRPC(p.ctx, pr, q)
+		case "git.prStatus":
+			return gitPrStatusRPC(p.ctx, pr)
+		case "scripts.list":
+			return projectScriptsRPC(pr)
+		default:
+			return a.worktreeRPC(p.ctx, pr, q)
+		}
+	}
+	switch q.Op {
+	case "terminal.list":
+		return a.listTerminals(), nil
+	case "terminal.close":
+		if q.Project == "" || q.Force {
+			return nil, p.closeTerminal(q)
+		}
+	}
+	if strings.HasPrefix(q.Op, "files.") || strings.HasPrefix(q.Op, "terminal.") {
+		pr, err := a.projects.project(q.Project)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(q.Op, "terminal.") {
+			return p.terminalRPC(q, pr)
+		}
+		return a.projects.files(pr, q.Op, q.Path, q.Text, q.Version, q.Target)
+	}
+	switch q.Op {
+	case "agent.upgrade":
+		if p.modelAccount().user != a.owner {
+			return nil, errors.New("只有设备所属账号可以升级 Agent")
+		}
+		var notify func(upgradeProgress)
+		if q.ID != "" {
+			notify = func(progress upgradeProgress) {
+				p.mu.Lock()
+				current := p.active
+				p.mu.Unlock()
+				if current == "" {
+					current = route
+				}
+				_ = p.send(current, map[string]any{"event": "agent.upgrade.progress", "requestId": q.ID, "value": progress})
+			}
+		}
+		return a.prepareUpgrade(p.ctx, notify)
+	case "projects.browse":
+		return a.projects.browse(q.Path, p.local)
+	case "projects.open", "projects.create":
+		name := ""
+		if q.Op == "projects.create" {
+			if _, err := singleName(q.Name); err != nil {
+				return nil, err
+			}
+			name = q.Name
+		}
+		pr, err := a.projects.selectPath(q.Path, name, p.local)
+		if err == nil {
+			a.stateChanged()
+		}
+		return pr, err
+	case "projects.pick":
+		path, err := pickDirectory(p.ctx)
+		if err != nil {
+			return nil, err
+		}
+		pr, err := a.projects.grant(path)
+		if err == nil {
+			a.stateChanged()
+		}
+		return pr, err
+	case "command.decide":
+		status := "denied"
+		if q.Allow {
+			status = "allowed"
+		}
+		return a.decideWithAnswer(q.Decision, q.Chat, status, q.Name, q.Text)
+	case "diagnostics.ping":
+		return time.Now().UnixMilli(), nil
+	case "chat.stop":
+		return a.pi.call(p.ctx, "stop", map[string]any{"chat": q.Chat})
+	case "state":
+		chats, err := a.pi.call(p.ctx, "list", nil)
+		if err != nil {
+			return nil, err
+		}
+		choice := a.store.get("choice")
+		selfUpgrade := false
+		if a.control != nil && a.store != nil {
+			_, _, err := resolveCurrentInstallation(a.control.status, a.store.dir)
+			selfUpgrade = err == nil
+		}
+		return map[string]any{
+			"activity": a.activitySnapshot(), "chats": chats, "choice": choice, "storage": a.store.path, "device": a.name,
+			"projects": a.projects.projects(), "workspaceVersion": 2, "defaultPath": a.projects.defaultPath, "engine": a.engine,
+			"gitReview": true, "gitWrite": true, "gitWorktrees": true, "gitBranches": true, "projectScripts": true,
+			"chatAttachments": a.engine == "paseo", "deviceManagement": a.engine == "paseo", "deviceImports": a.engine == "paseo", "webSearch": a.engine == "paseo",
+			"selfUpgrade": selfUpgrade, "sessionTools": a.engine == "paseo", "forkBySeq": a.engine == "paseo", "terminalList": true, "terminalCommands": true, "historyUpdates": true, "historyIntegrity": 1,
+		}, nil
+	case "history.watch", "history.check":
+		if len(q.Chat) != 36 || q.Subscription == "" || len(q.Subscription) > 100 {
+			return nil, errors.New("会话订阅无效")
+		}
+		if q.Op == "history.check" {
+			return p.checkHistory(q.Chat, q.Subscription), nil
+		}
+		p.mu.Lock()
+		p.history = nil
+		p.viewChat = ""
+		p.mu.Unlock()
+		page, err := a.historySnapshot(p.ctx, q.Chat, 0)
+		if err != nil {
+			return nil, err
+		}
+		if q.HistoryDigestVersion == 2 {
+			page.DigestVersion = 2
+		}
+		return historyWatchResponse{Subscription: q.Subscription, History: page, Digest: page.digest()}, nil
+	case "history.page":
+		if len(q.Chat) != 36 || q.Before <= 0 {
+			return nil, errors.New("会话翻页位置无效")
+		}
+		page, err := a.historySnapshot(p.ctx, q.Chat, q.Before)
+		if err != nil {
+			return nil, err
+		}
+		if q.HistoryDigestVersion == 2 {
+			page.DigestVersion = 2
+		}
+		return map[string]any{"history": page, "digest": page.digest()}, nil
+	case "history":
+		p.mu.Lock()
+		p.viewChat = q.Chat
+		p.mu.Unlock()
+		return a.readHistory(p.ctx, q.Chat, q.Before)
+	case "models.sync":
+		return p.syncModelCatalog(p.modelAccount(), q.Version)
+	case "models":
+		catalog, err := a.modelCatalog(p.ctx, p.modelAccount(), true)
+		return catalog.models, err
+	case "run.get", "run.set", "goal.pause", "goal.stop":
+		if a.engine != "paseo" || len(q.Chat) != 36 {
+			return nil, errors.New("运行设置需要新版设备 Agent")
+		}
+		value, err := a.pi.call(p.ctx, q.Op, map[string]any{"chat": q.Chat, "run": q.Run})
+		if err == nil && q.Op != "run.get" {
+			a.stateChanged()
+		}
+		return value, err
+	case "chat.attachment":
+		return a.pi.call(p.ctx, q.Op, map[string]any{"chat": q.Chat, "turn": q.Turn, "index": q.Offset})
+	case "choose", "send", "goal.resume", "plan.execute", "session.compact", "session.deliver":
+		if q.Op == "session.compact" {
+			q.Text = "/compact"
+		}
+		if q.Op == "plan.execute" {
+			if a.engine != "paseo" {
+				return nil, errors.New("规划模式需要新版设备 Agent")
+			}
+			q.Text = "执行我已批准的计划，并核验结果。"
+		}
+		if q.Op == "goal.resume" {
+			if a.engine != "paseo" {
+				return nil, errors.New("目标模式需要新版 Agent")
+			}
+			q.Text = "继续当前目标并验证验收条件。"
+		}
+		if q.Op == "send" && len(q.Chat) == 36 && len(q.Turn) == 36 {
+			a.timing(turnTiming{Chat: q.Chat, Turn: q.Turn, Phase: "received", At: q.receivedAt})
+		}
+		account := p.modelAccount()
+		catalog, err := a.modelCatalog(p.ctx, account, false)
+		choices := catalog.models
+		if err != nil {
+			return nil, err
+		}
+		var selected *model
+		for i := range choices {
+			if choices[i].ID == q.Model && choices[i].Group == q.Group {
+				selected = &choices[i]
+				break
+			}
+		}
+		if selected == nil {
+			return nil, errors.New("请从账号可用的对话模型中选择")
+		}
+		if q.Op == "choose" {
+			if q.Chat != "" && a.engine == "paseo" {
+				if _, err = a.pi.call(p.ctx, "model.choose", map[string]any{"chat": q.Chat, "modelInfo": selected}); err != nil {
+					return nil, err
+				}
+			}
+			data, _ := json.Marshal(selected)
+			err = a.store.put("choice", string(data))
+			if err == nil {
+				a.stateChanged()
+			}
+			return nil, err
+		}
+		if len(q.Chat) != 36 || len(q.Turn) != 36 || len(q.Text) > 128<<10 || strings.TrimSpace(q.Text) == "" {
+			return nil, errors.New("消息内容或会话标识无效")
+		}
+		var pr project
+		var rules string
+		if q.Project != "" {
+			pr, err = a.projects.project(q.Project)
+			if err != nil {
+				return nil, err
+			}
+			r, e := projectRoot(pr)
+			if e != nil {
+				return nil, e
+			}
+			rules, e = projectRules(r, ".", false)
+			r.Close()
+			if e != nil {
+				return nil, e
+			}
+		}
+		key, err := a.api.chatKey(p.ctx, account.token, account.user, q.Group)
+		if err != nil {
+			return nil, err
+		}
+		result, err := a.pi.call(p.ctx, "send", map[string]any{"chat": q.Chat, "turn": q.Turn, "text": strings.TrimSpace(q.Text), "attachments": q.Attachments, "model": q.Model, "group": q.Group, "key": key, "context": selected.Context, "maxOutput": selected.MaxOutput, "user": account.user, "sessionToken": account.token, "grantCheckedAt": catalog.checked.UnixMilli(), "modelInfo": selected, "resumeGoal": q.Op == "goal.resume", "approvePlan": q.Op == "plan.execute", "queued": q.Op == "session.deliver", "compact": q.Op == "session.compact", "rules": rules, "project": pr.ID, "workdir": pr.Path})
+		if err == nil {
+			a.stateChanged()
+		}
+		return result, err
+	default:
+		return nil, fmt.Errorf("未知操作 %q", q.Op)
+	}
+}

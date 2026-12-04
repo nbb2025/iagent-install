@@ -1,0 +1,506 @@
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, rmSync } from 'node:fs'
+import { RunSettings, configFingerprint } from './run-settings.mjs'
+import { describeModel } from './coding-models.mjs'
+import { installPaseoReplyHistory, isDuplicateReplyError, isReplyId, modelSource } from './reply-source.mjs'
+import { bridgeRoute, bridgeRequest, hasTextDelta } from './model-bridge.mjs'
+import { executeNativeWebSearch, WebSearchError } from './web-search.mjs'
+import { createServer } from 'node:http'
+import { join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { Readable, Transform } from 'node:stream'
+import { StringDecoder } from 'node:string_decoder'
+import { pipeline } from 'node:stream/promises'
+import { fileURLToPath } from 'node:url'
+import { createPaseoDaemon, createRootLogger, hashDaemonPassword } from '@getpaseo/server'
+import { createPaseoApi } from '@getpaseo/client'
+import { DaemonClient } from '@getpaseo/client/internal/daemon-client'
+import { messageAttachments } from './message-attachments.mjs'
+import { createSessionTools } from './session-tools.mjs'
+import { createSessionManagement } from './session-management.mjs'
+import { createDeviceExtensions } from './device-extensions.mjs'
+
+if (process.platform !== 'win32') process.umask(0o077)
+const root = resolve(process.argv[2])
+const api = process.argv[3]
+const home = join(root, 'paseo')
+const settings = new RunSettings(join(home, 'run-settings'))
+const piHome = join(home, 'pi')
+mkdirSync(piHome, { recursive: true, mode: 0o700 })
+const credential = randomBytes(32).toString('hex')
+const observedRuns = new Set()
+function notifyActivity(chat, phase) {
+  write({ event: 'session.activity', value: { chat, phase } })
+}
+function recordActivity(chat, phase, value = settings.get(chat)) {
+  observedRuns.add(chat)
+  if (value.lastRun !== phase) {
+    value.lastRun = phase
+    settings.save(chat, value)
+  }
+  notifyActivity(chat, phase)
+}
+const requests = new Map()
+const running = new Map()
+const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+const write = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+let notification
+function changed() {
+  if (!notification) notification = setTimeout(() => {
+    notification = undefined
+    write({ event: 'changed' })
+  }, 32)
+}
+
+function reply(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+  res.end(JSON.stringify(value))
+}
+
+async function jsonBody(req) {
+  let size = 0
+  const chunks = []
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > 16 * 1024 * 1024) throw new Error('请求内容过大')
+    chunks.push(chunk)
+  }
+  return JSON.parse(Buffer.concat(chunks).toString())
+}
+
+function requestDevice(value, signal) {
+  const id = randomUUID()
+  return new Promise((resolve,reject) => {
+    const stop = () => {
+      requests.delete(id)
+      write({ event:'tool.cancel', id })
+      reject(new Error('操作已取消'))
+    }
+    const settle = (problem,result) => {
+      signal.removeEventListener('abort', stop)
+      if (problem) reject(new Error(problem))
+      else resolve(result)
+    }
+    requests.set(id,settle)
+    if (signal.aborted) return stop()
+    signal.addEventListener('abort',stop,{once:true})
+    write({event:'tool',value:{...value,id}})
+  })
+}
+
+function invalidateCredentials(request, status) {
+  if (status === 401 || status === 403) {
+    write({event:'tool',value:{id:randomUUID(),tool:'credentials.invalidate',user:request.user,group:request.group}})
+  }
+}
+
+const bridge = createServer(async (req, res) => {
+  const [pathname, query] = req.url.split('?', 2)
+  const match = /^\/([^/]+)\/(.+)$/.exec(pathname)
+  const protocol = match && bridgeRoute(match[2])
+  const localKey = protocol === 'anthropic-messages' ? req.headers['x-api-key']
+    : protocol === 'google-generative-ai' ? req.headers['x-goog-api-key'] : undefined
+  const authorization = Buffer.from(localKey || req.headers.authorization?.replace(/^Bearer /, '') || '')
+  const expected = Buffer.from(credential)
+  if (authorization.length !== expected.length || !timingSafeEqual(authorization, expected)) return reply(res, 401, { error: '无效的本机请求' })
+  const turn = match && running.get(match[1])
+  if (match?.[2] === 'config' && req.method === 'GET' && uuid.test(match[1])) {
+    try {
+      const state = settings.get(match[1])
+      return reply(res, 200, { state, model: state.model })
+    } catch (error) { return reply(res, 500, {error:error.message}) }
+  }
+  if (req.method !== 'POST' || !turn || turn.abort.signal.aborted) return reply(res, 409, { error: '没有正在运行的会话轮次' })
+  const webSearch = match[2] === 'web_search'
+  if (webSearch && turn.state.webSearch === false) return reply(res,403,{error:'本会话已关闭联网搜索'})
+  if (!webSearch && match[2] !== 'tool' && (!protocol || protocol !== turn.state.model.api)) return reply(res,404,{error:'无效的模型协议'})
+  const cancellation = new AbortController()
+  const cancel = () => cancellation.abort()
+  res.on('close', cancel)
+  const signal = AbortSignal.any([turn.abort.signal, cancellation.signal])
+  try {
+    const body = await jsonBody(req)
+    if (match[2] === 'tool') {
+      if ((!turn.request.project && body.tool !== 'ask_user') || !body.args || typeof body.tool !== 'string') return reply(res, 403, { error: '请先选择项目' })
+      if (body.tool.startsWith('credentials.')) return reply(res,403,{error:'无效的项目工具'})
+      const value = await requestDevice({...body.args, chat:match[1], project:turn.request.project, tool:body.tool, mode:turn.state.mode, permission:turn.state.permission}, signal)
+      return reply(res, 200, { value })
+    }
+    const mark = (phase, at = Date.now()) => {
+      if (turn[phase]) return
+      turn[phase] = true
+      write({ event: 'timing', value: { chat: turn.request.chat, turn: turn.request.turn, phase, at } })
+    }
+    if (turn.request.sessionToken && Date.now() - turn.request.grantCheckedAt > 120000) {
+      try {
+        turn.request.key = await requestDevice({tool:'credentials.refresh',user:turn.request.user,group:turn.request.group,
+          model:turn.request.model,sessionToken:turn.request.sessionToken},signal)
+        turn.request.grantCheckedAt=Date.now()
+      } catch (error) {
+        if (turn.state.mode==='goal') settings.settle(turn.request.chat,'paused',error.message)
+        return reply(res,403,{error:webSearch ? error.message : {message:error.message}})
+      }
+    }
+    if (webSearch) {
+      const value = await executeNativeWebSearch({ api, query: body?.query, key: turn.request.key, model: turn.state.model, signal })
+      return reply(res,200,{value})
+    }
+    if (turn.state.mode === 'goal' && !settings.next(turn.request.chat)) {
+      changed()
+      return reply(res,409,{error:{message:'目标已暂停，请查看运行设置'}})
+    }
+    const requestedAt = Date.now()
+    mark('modelRequested', requestedAt)
+    const upstream = bridgeRequest(match[2], query, req.headers, body, turn.request, turn.state)
+    const response = await fetch(`${api}/${upstream.path}`, {
+      method: 'POST', redirect: 'error', signal,
+      headers: upstream.headers, body: JSON.stringify(upstream.body),
+    })
+    invalidateCredentials(turn.request, response.status)
+    if (!response.ok && turn.state.mode === 'goal') settings.settle(turn.request.chat, 'paused', '模型服务返回 HTTP ' + response.status)
+    res.writeHead(response.status, { 'Content-Type': response.headers.get('content-type') || 'application/json' })
+    if (!response.body) return res.end()
+    const stream = Readable.fromWeb(response.body)
+    if (turn.firstToken || !response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {
+      await pipeline(stream, res, { signal })
+    } else {
+      let tail = ''
+      const decoder = new StringDecoder('utf8')
+      const probe = new Transform({ transform(chunk, _, next) {
+        if (!turn.firstToken) {
+          const events = (tail + decoder.write(chunk)).split(/\r?\n\r?\n/)
+          tail = events.pop().slice(-1024 * 1024)
+          if (events.some(event => hasTextDelta(protocol, event))) {
+            mark('textRequested', requestedAt)
+            mark('firstToken')
+          }
+        }
+        next(null, chunk)
+      } })
+      await pipeline(stream, probe, res, { signal })
+    }
+  } catch (error) {
+    if (error instanceof WebSearchError) invalidateCredentials(turn.request, error.status)
+    if (!signal.aborted && !res.headersSent) reply(res, error instanceof WebSearchError ? error.status : 502, { error: error.message })
+    else if (!res.writableEnded) res.destroy()
+  } finally {
+    res.removeListener('close', cancel)
+  }
+})
+await new Promise((resolve, reject) => bridge.once('error', reject).listen(0, '127.0.0.1', resolve))
+const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`
+await installPaseoReplyHistory()
+const daemon = await createPaseoDaemon({
+  listen: '127.0.0.1:0', paseoHome: home, agentStoragePath: join(home, 'agents'),
+  staticDir: join(home, 'static'), corsAllowedOrigins: [],
+  auth: { password: hashDaemonPassword(credential) }, agentClients: {}, relayEnabled: false,
+  tools: { enabled: false }, mcpEnabled: false, pluginsEnabled: false,
+  usageEnabled: false, browserToolsEnabled: false, mcpDebug: false,
+  providerOverrides: {
+    claude: { enabled: false },
+    codex: { enabled: false },
+    copilot: { enabled: false },
+    opencode: { enabled: false },
+    omp: { enabled: false },
+    pi: {
+      command: [process.execPath, fileURLToPath(new URL('./paseo-pi.mjs', import.meta.url))],
+      env: { IAGENT_PASEO_BRIDGE: bridgeOrigin, IAGENT_PASEO_CREDENTIAL: credential, IAGENT_PASEO_PI_HOME: piHome },
+    },
+  },
+}, createRootLogger({ level: 'fatal', format: 'json' }, { paseoHome: home, file: false }))
+await daemon.start()
+const target = daemon.getListenTarget()
+const driver = new DaemonClient({ clientId: randomUUID(), clientType: 'cli', url: `ws://127.0.0.1:${target.port}/ws`, password: credential })
+const client = createPaseoApi(driver)
+await driver.connect()
+const extensions = createDeviceExtensions(piHome)
+const uploads = messageAttachments(piHome)
+const sessions = createSessionManagement({
+  daemon, driver, piHome, running,
+  clearSessionFiles(chat) {
+    extensions.forget(chat)
+    sessionTools.forget(chat)
+    uploads.forget(chat)
+    observedRuns.delete(chat)
+    notifyActivity(chat, 'idle')
+    rmSync(settings.file(chat), { force: true })
+  },
+})
+const sessionTools = createSessionTools({piHome,daemon,driver,settings,sessions,running,changed,timelineMessage})
+const reloading = new Set()
+await sessions.recover()
+// Populate the first activity snapshot while reading the existing session
+// directory. No additional settings scan or history reads on daemon startup.
+function restoreActivity(record, state) {
+  if (observedRuns.has(record.id)) return
+  observedRuns.add(record.id)
+  if (state.lastRun === 'running') recordActivity(record.id, 'failed', state)
+  else if (state.lastRun === 'failed' || (!state.lastRun && (record.status === 'error' || record.attentionReason === 'error'))) notifyActivity(record.id, 'failed')
+}
+client.agents.subscribe(changed)
+
+async function list() {
+  const chats = []
+  let cursor
+  do {
+    // Creation time and ID stay fixed while other clients send or rename.
+    const page = await client.agents.list({ sort: [{ key: 'created_at', direction: 'desc' }], page: { limit: 200, cursor } })
+    for (const { agent } of page.entries) {
+      if (!uuid.test(agent.id) || agent.internal || agent.provider !== 'pi' || agent.archivedAt) continue
+      const state = settings.get(agent.id)
+      restoreActivity(agent, state)
+      const model = state.model
+      chats.push({
+        id: agent.id,
+        project: agent.metadata?.['iagent.project'] || '',
+        cwd: agent.cwd || '',
+        model: model?.id || agent.metadata?.['iagent.model'],
+        group: model?.group_id ?? Number(agent.metadata?.['iagent.group'] || 0),
+        title: agent.title || '新对话',
+        updated: Date.parse(agent.updatedAt || agent.createdAt) || 0,
+      })
+    }
+    cursor = page.pageInfo.nextCursor
+  } while (cursor)
+  return chats.sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id))
+}
+
+function timelineMessage({ item, seqStart, timestamp }, source, chat) {
+  const common = { seq: seqStart, id: String(seqStart), created: Date.parse(timestamp) }
+  if (item.type === 'user_message') return { ...common, role: 'user', text: uploads.presentation(chat,item), status: 'done' }
+  if (item.type === 'assistant_message' || item.type === 'error') {
+    if (isDuplicateReplyError(item)) return null
+    const systemError = item.type === 'assistant_message' && !item.messageId && item.text.startsWith('[Error] ')
+      ? item.text.slice('[Error] '.length) : undefined
+    const turn = running.get(chat)
+    const live = turn?.startSeq !== undefined && seqStart > turn.startSeq
+    if (!source && live && (isReplyId(item.messageId) || item.type === 'error')) {
+      source = { ...turn.source, status: 'streaming' }
+    }
+    const error = item.type === 'error' ? item.message : systemError || source?.error
+    const text = item.type === 'assistant_message' && !systemError && item.text !== error ? item.text : ''
+    return { ...common, role: 'assistant', text, error, model: source?.model, status: source?.status || (error ? 'failed' : 'done'), source }
+  }
+  if (item.type === 'tool_call') {
+    const hasMeta = item.detail !== undefined || item.input !== undefined
+    const payload = hasMeta
+      ? {
+          ...(item.detail !== undefined ? { detail: item.detail } : {}),
+          ...(item.input !== undefined ? { input: item.input } : {}),
+          ...(item.result !== undefined ? { result: item.result } : {}),
+          ...(item.error !== undefined ? { error: item.error } : {}),
+        }
+      : (item.result ?? item.error ?? {})
+    return {
+      ...common, role: 'tool', tool: item.name, status: item.status, text: JSON.stringify(payload),
+    }
+  }
+  return null
+}
+
+async function history(chat, before) {
+  const handle = client.agents.ref(chat)
+  if (!await handle.refresh()) return { messages: [], project: '', busy: running.has(chat), more: false }
+  let page = await handle.timeline.refetch({ direction: 'tail', limit: 60 })
+  if (before && page.startCursor) {
+    page = await handle.timeline.refetch({ direction: 'before', cursor: { ...page.startCursor, seq: before }, limit: 60 })
+  }
+  const metadata = handle.metadata || {}
+  let cursor = before || Infinity
+  for (;;) {
+    if (page.error) throw new Error(page.error)
+    const record = await daemon.agentStorage.get(chat)
+    const sources = await sessionTools.replySources(record, page.entries)
+    const messages = page.entries.map(entry => timelineMessage(entry, sources.get(entry.seqStart), chat)).filter(Boolean)
+    const more = Boolean(page.hasOlder && page.startCursor && page.startCursor.seq < cursor)
+    if (messages.length || !more) {
+      return { messages, project: metadata['iagent.project'] || '', busy: running.has(chat), more }
+    }
+    // A timeline page can contain only internal events, which the chat does not display.
+    cursor = page.startCursor.seq
+    page = await handle.timeline.refetch({ direction: 'before', cursor: page.startCursor, limit: 60 })
+  }
+}
+
+async function send(q) {
+  if (!uuid.test(q.turn) || typeof q.text !== 'string' || !q.text.trim() || Buffer.byteLength(q.text) > 131072) throw new Error('消息无效')
+  await sessions.writable(q.chat)
+  let handle = client.agents.ref(q.chat)
+  const existing = await handle.refresh()
+  if (existing && (handle.metadata?.['iagent.project'] || '') !== (q.project || '')) throw new Error('此对话已关联其他项目')
+  if ((q.compact || q.queued) && !existing) throw new Error('请先选择已有会话')
+  if (q.queued && !sessionTools.matches(q.chat,q.turn,q.text)) throw new Error('待发消息已更改，请刷新')
+  const pending = running.get(q.chat)
+  if (pending) {
+    if (pending.request.turn === q.turn && pending.request.text === q.text && JSON.stringify(pending.request.attachments || []) === JSON.stringify(q.attachments || []) && pending.request.model === q.model && pending.request.group === q.group && pending.request.project === q.project) return pending.accepted
+    throw new Error('此会话已有回复正在生成')
+  }
+  if (reloading.has(q.chat)) throw new Error('正在重新载入会话')
+  q.extensionsRevision = extensions.revision(q.project)
+  sessions.ensureOpen(q.chat)
+  const info = describeModel(q.modelInfo || {id:q.model, api:'openai-responses', group_id:q.group, context_length:q.context, max_output_tokens:q.maxOutput})
+  settings.choose(q.chat, info)
+  const state = q.compact ? {...settings.get(q.chat), mode:'agent'} : q.approvePlan ? settings.approvePlan(q.chat) : settings.begin(q.chat, q.resumeGoal)
+  const fingerprint = configFingerprint(info, state, q.extensionsRevision)
+  const turn = { request: q, state, source: modelSource(info), abort: new AbortController() }
+  recordActivity(q.chat, 'running')
+  running.set(q.chat, turn)
+  changed()
+  let subscription
+  turn.accepted = (async () => {
+    if (!existing) {
+      handle = await client.agents.create({
+        agentId: q.chat, idempotencyKey: q.chat, cwd: q.workdir || root,
+        config: { provider: 'pi/iagent-workspace/' + info.id }, title: Array.from(q.text.trim()).slice(0, 40).join(''),
+        env: { IAGENT_PASEO_CHAT: q.chat, IAGENT_PASEO_PROJECT: q.project || '' },
+        metadata: { 'iagent.project': q.project || '', 'iagent.model': q.model, 'iagent.group':String(q.group), 'iagent.config':fingerprint },
+      })
+    }
+    if ((handle.metadata?.['iagent.project'] || '') !== (q.project || '')) throw new Error('此对话已关联其他项目')
+    if (handle.metadata?.['iagent.config'] !== fingerprint) {
+      await handle.reload()
+      await handle.setMetadata({ 'iagent.model':q.model, 'iagent.group':String(q.group), 'iagent.config':fingerprint })
+    }
+    subscription = handle.timeline.subscribe(changed)
+    await subscription.ready
+    const tail = await handle.timeline.refetch({direction:'tail', limit:1})
+    turn.startSeq = tail.entries.at(-1)?.seqEnd ?? -1
+    if (turn.stopping || turn.abort.signal.aborted) throw new Error('生成已停止')
+    const media = uploads.prepare(q, info)
+    await handle.send(q.text, { messageId: q.turn, ...media })
+    if (q.queued) sessionTools.delivered(q.chat,q.turn)
+    void follow(handle).catch(error => { turn.failed = true; pause(error.message) }).finally(finish)
+    return { chat: q.chat }
+  })().catch(error => { turn.failed = true; pause(error.message); finish(); throw error })
+  function pause(reason) {
+    if (state.mode === 'goal' && running.get(q.chat) === turn) settings.settle(q.chat,'paused',reason)
+  }
+  async function follow(handle) {
+    // The provider runs /compact out of band. Its regular turn is already idle
+    // while its summarizer still needs this turn's authenticated model bridge.
+    if (q.compact) {
+      const deadline = Date.now()+10*60*1000
+      while (!turn.abort.signal.aborted && Date.now()<deadline) {
+        const page = await handle.timeline.refetch({direction:'tail',limit:12})
+        const recent = page.entries.filter(entry => entry.seqEnd > turn.startSeq)
+        if (recent.some(({item}) => item.type==='assistant_message' && item.text.startsWith('[Error] Failed to compact context'))) { turn.failed = true; return }
+        if (recent.some(({item}) => item.type==='compaction' && item.status==='completed')) return
+        await sleep(250, undefined, {signal:turn.abort.signal})
+      }
+      turn.failed = !turn.abort.signal.aborted
+      return
+    }
+    for (;;) {
+      const result = await handle.waitForFinish(600000)
+      if (result.status === 'timeout' && !turn.stopping && !turn.abort.signal.aborted) continue
+      turn.finishedNormally = result.status === 'idle'
+      turn.failed = result.status === 'error' || Boolean(result.error)
+      if (!turn.stopping && !turn.abort.signal.aborted && state.mode==='plan' && result.status==='idle' && result.lastMessage?.trim()) {
+        settings.planReady(q.chat, q.turn)
+      }
+      if (turn.stopping || turn.abort.signal.aborted || state.mode !== 'goal' || settings.get(q.chat).goal.status !== 'running') return
+      if (result.status !== 'idle') return pause(result.error || '目标执行已中断')
+      const evidence = /(?:^|\n)验收完成[：:]([^\n]+)\s*$/.exec(result.lastMessage || '')?.[1]?.trim()
+      if (evidence) { settings.settle(q.chat,'completed','',evidence.slice(0,4000)); return }
+      const goal = settings.get(q.chat).goal
+      if (!goal.used || goal.used >= goal.maxTurns) return pause(goal.used ? '轮次预算已用完' : '模型未返回有效响应')
+      await handle.send('继续完成当前目标。请核对验收条件，完成后报告具体的验证结果。', {messageId:randomUUID()})
+    }
+  }
+  function finish() {
+    subscription?.()
+    if (running.get(q.chat) === turn) {
+      running.delete(q.chat)
+      recordActivity(q.chat, turn.failed && !turn.stopping && !turn.abort.signal.aborted ? 'failed' : 'idle')
+    }
+    if (turn.finishedNormally && !turn.stopping && !turn.abort.signal.aborted && state.mode !== 'goal' && !q.compact) {
+      const next = sessionTools.next(q.chat)
+      if (next) {
+        // A retry keeps its message ID. Credentials never enter the on-disk outbox.
+        const queued = {...q, text:next.text, turn:next.id, attachments:[], queued:true, approvePlan:false, resumeGoal:false}
+        void send(queued).catch(changed)
+      }
+    }
+    turn.abort.abort()
+    turn.request.key = undefined
+    turn.request.sessionToken = undefined
+    changed()
+  }
+  return turn.accepted
+}
+
+const input = createInterface({ input: process.stdin })
+input.on('line', async line => {
+  let q
+  try {
+    q = JSON.parse(line)
+    if (q.op === 'tool.result') {
+      const complete = requests.get(q.id)
+      requests.delete(q.id)
+      complete?.(q.error, q.value)
+      return
+    }
+    let value
+    if (q.op.startsWith('session.')) value = await sessionTools.handle(q)
+    else if (q.op.startsWith('sessions.')) {
+      if (reloading.has(q.chat)) throw new Error('正在重新载入会话')
+      value = await sessions.handle(q)
+      if (q.op === 'sessions.archive') {
+        observedRuns.delete(q.chat)
+        notifyActivity(q.chat, 'idle')
+      }
+    } else if (q.op === 'extensions.reload') {
+      if (!uuid.test(q.chat) || running.has(q.chat) || reloading.has(q.chat)) throw new Error('请在当前对话空闲时重新载入')
+      reloading.add(q.chat)
+      try {
+        await sessions.writable(q.chat)
+        const handle = client.agents.ref(q.chat)
+        if (!await handle.refresh() || (handle.metadata?.['iagent.project'] || '') !== (q.project || '')) throw new Error('请先打开当前项目中的现有对话')
+        await handle.reload()
+        await handle.commands()
+        value = await extensions.handle({ ...q, op: 'extensions.loaded' })
+      } finally { reloading.delete(q.chat) }
+    } else if (q.op.startsWith('extensions.')) value = await extensions.handle(q)
+    else if (q.op === 'catalog.enrich') value = q.models.map(describeModel)
+    else if (q.op === 'list') value = await list()
+    else {
+      if (!uuid.test(q.chat)) throw new Error('会话标识无效')
+      if (q.op === 'chat.attachment') value = uploads.get(q.chat, q.turn, q.index)
+      else if (q.op === 'run.get') value=settings.get(q.chat)
+      else if (q.op === 'run.set' || q.op === 'model.choose') {
+        sessions.ensureOpen(q.chat)
+        if (running.has(q.chat)) throw new Error('请先暂停当前轮次，再调整运行设置')
+        value=q.op === 'run.set' ? settings.configure(q.chat,q.run) : settings.choose(q.chat,describeModel(q.modelInfo))
+        changed()
+      } else if (q.op === 'history') value = await history(q.chat, q.before)
+      else if (q.op === 'send') value = await send(q)
+      else if (['stop','goal.pause','goal.stop'].includes(q.op)) {
+        const turn = running.get(q.chat)
+        if (q.op !== 'stop' && settings.get(q.chat).mode !== 'goal') throw new Error('当前会话未处于目标模式')
+        value=settings.settle(q.chat,q.op==='goal.stop'?'stopped':'paused',q.op==='goal.stop'?'用户已停止':'用户已暂停')
+        if (turn && !turn.stopping) {
+          turn.stopping = true
+          try {
+            await turn.accepted.catch(() => {})
+            if (running.get(q.chat) === turn) await driver.cancelAgent(q.chat)
+          } finally {
+            turn.abort.abort()
+          }
+        }
+        changed()
+      } else throw new Error('未知的本机运行时操作')
+    }
+    write({ id: q.id, value })
+  } catch (error) {
+    if (q?.id) write({ id: q.id, error: error.message })
+  }
+})
+input.once('close', async () => {
+  for (const turn of running.values()) turn.abort.abort()
+  await client.dispose().catch(() => {})
+  await driver.close().catch(() => {})
+  await daemon.stop().catch(() => {})
+  bridge.close()
+})
+write({ event: 'ready' })

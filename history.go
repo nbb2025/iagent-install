@@ -1,0 +1,362 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const historyUpdateInterval = 35 * time.Millisecond
+
+type historyReplySource struct {
+	Model        string `json:"model,omitempty"`
+	GroupID      string `json:"groupId,omitempty"`
+	GroupName    string `json:"groupName,omitempty"`
+	API          string `json:"api,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	DurationMs   *int64 `json:"durationMs,omitempty"`
+	InputTokens  *int64 `json:"inputTokens,omitempty"`
+	OutputTokens *int64 `json:"outputTokens,omitempty"`
+	FinishReason string `json:"finishReason,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+type historyMessage struct {
+	Seq    int64               `json:"seq"`
+	ID     string              `json:"id"`
+	Role   string              `json:"role"`
+	Text   string              `json:"text"`
+	Tool   string              `json:"tool,omitempty"`
+	Error  string              `json:"error,omitempty"`
+	Status string              `json:"status,omitempty"`
+	Source *historyReplySource `json:"source,omitempty"`
+}
+
+func (m historyMessage) equal(other historyMessage) bool {
+	source, otherSource := m.Source, other.Source
+	m.Source, other.Source = nil, nil
+	return m == other && reflect.DeepEqual(source, otherSource)
+}
+
+type historySnapshot struct {
+	DigestVersion int              `json:"digestVersion,omitempty"`
+	Messages      []historyMessage `json:"messages"`
+	Approvals     []proposal       `json:"approvals"`
+	Project       string           `json:"project"`
+	Busy          bool             `json:"busy"`
+	More          bool             `json:"more"`
+}
+
+type historyWatch struct {
+	chat         string
+	subscription string
+	revision     int
+	snapshot     historySnapshot
+	checksum     func() string
+}
+
+type historyWatchResponse struct {
+	Subscription string          `json:"subscription"`
+	History      historySnapshot `json:"history"`
+	Digest       string          `json:"digest"`
+}
+
+type historyMessageUpdate struct {
+	Seq      int64           `json:"seq"`
+	Message  *historyMessage `json:"message,omitempty"`
+	Append   string          `json:"append,omitempty"`
+	KeepText bool            `json:"keepText,omitempty"`
+}
+
+type historyUpdate struct {
+	Event        string                 `json:"event"`
+	Subscription string                 `json:"subscription"`
+	Revision     int                    `json:"revision"`
+	Digest       string                 `json:"digest,omitempty"`
+	Messages     []historyMessageUpdate `json:"messages,omitempty"`
+	Removed      []int64                `json:"removed,omitempty"`
+	Approvals    *[]proposal            `json:"approvals,omitempty"`
+	Project      *string                `json:"project,omitempty"`
+	Busy         *bool                  `json:"busy,omitempty"`
+	More         *bool                  `json:"more,omitempty"`
+}
+
+// Length-prefixed UTF-8 fields keep the browser and agent independent of JSON encoding.
+func (s historySnapshot) digest() string {
+	hash := sha256.New()
+	var length [4]byte
+	field := func(value string) {
+		binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+		hash.Write(length[:])
+		hash.Write([]byte(value))
+	}
+	flag := func(value bool) {
+		if value {
+			field("1")
+		} else {
+			field("0")
+		}
+	}
+	number := func(value *int64) string {
+		if value == nil {
+			return ""
+		}
+		return strconv.FormatInt(*value, 10)
+	}
+	if s.DigestVersion == 2 {
+		field("iagent.history.v2")
+	} else {
+		field("iagent.history.v1")
+	}
+	field(s.Project)
+	flag(s.Busy)
+	flag(s.More)
+	field(strconv.Itoa(len(s.Messages)))
+	for _, message := range s.Messages {
+		field(strconv.FormatInt(message.Seq, 10))
+		field(message.ID)
+		field(message.Role)
+		field(message.Text)
+		field(message.Tool)
+		field(message.Error)
+		field(message.Status)
+		if s.DigestVersion == 2 {
+			flag(message.Source != nil)
+			if source := message.Source; source != nil {
+				field(source.Model)
+				field(source.GroupID)
+				field(source.GroupName)
+				field(source.API)
+				field(source.Provider)
+				field(number(source.DurationMs))
+				field(number(source.InputTokens))
+				field(number(source.OutputTokens))
+				field(source.FinishReason)
+				field(source.Status)
+				field(source.Error)
+			}
+		}
+	}
+	field(strconv.Itoa(len(s.Approvals)))
+	for _, approval := range s.Approvals {
+		field(approval.ID)
+		field(approval.Command)
+		field(approval.Directory)
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// Published revisions are immutable. A busy revision is hashed only if a browser checks it.
+func newHistoryWatch(chat, subscription string, revision int, page historySnapshot, digest string) *historyWatch {
+	checksum := func() string { return digest }
+	if digest == "" {
+		checksum = sync.OnceValue(page.digest)
+	}
+	return &historyWatch{chat: chat, subscription: subscription, revision: revision, snapshot: page, checksum: checksum}
+}
+
+func (a *agent) readHistory(ctx context.Context, chat string, before int64) (map[string]any, error) {
+	value, err := a.pi.call(ctx, "history", map[string]any{"chat": chat, "before": before})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := value.(map[string]any)
+	if !ok {
+		return nil, errors.New("会话记录格式无效")
+	}
+	data["approvals"] = a.pendingCommands(chat)
+	return data, nil
+}
+
+func (a *agent) historySnapshot(ctx context.Context, chat string, before int64) (historySnapshot, error) {
+	if before == 0 {
+		return a.latestHistory.get(ctx, chat, func(readCtx context.Context) (historySnapshot, error) {
+			return a.readSnapshot(readCtx, chat, 0)
+		})
+	}
+	return a.readSnapshot(ctx, chat, before)
+}
+
+func (a *agent) readSnapshot(ctx context.Context, chat string, before int64) (historySnapshot, error) {
+	data, err := a.readHistory(ctx, chat, before)
+	if err != nil {
+		return historySnapshot{}, err
+	}
+	messages, ok := data["messages"].([]any)
+	if !ok {
+		return historySnapshot{}, errors.New("会话消息格式无效")
+	}
+	snapshot := historySnapshot{Messages: make([]historyMessage, 0, len(messages))}
+	snapshot.Approvals, _ = data["approvals"].([]proposal)
+	snapshot.Project, _ = data["project"].(string)
+	snapshot.Busy, _ = data["busy"].(bool)
+	snapshot.More, _ = data["more"].(bool)
+	for _, entry := range messages {
+		fields, ok := entry.(map[string]any)
+		if !ok {
+			return historySnapshot{}, errors.New("会话消息格式无效")
+		}
+		seq, ok := fields["seq"].(float64)
+		if !ok || seq < 0 || seq != float64(int64(seq)) {
+			return historySnapshot{}, errors.New("会话消息序号无效")
+		}
+		var message historyMessage
+		message.Seq = int64(seq)
+		message.ID, _ = fields["id"].(string)
+		message.Role, _ = fields["role"].(string)
+		message.Text, _ = fields["text"].(string)
+		message.Tool, _ = fields["tool"].(string)
+		message.Error, _ = fields["error"].(string)
+		message.Status, _ = fields["status"].(string)
+		if source, ok := fields["source"].(map[string]any); ok && message.Role == "assistant" {
+			data, err := json.Marshal(source)
+			if err != nil {
+				return historySnapshot{}, err
+			}
+			message.Source = &historyReplySource{}
+			if err := json.Unmarshal(data, message.Source); err != nil {
+				return historySnapshot{}, err
+			}
+		}
+		snapshot.Messages = append(snapshot.Messages, message)
+	}
+	return snapshot, nil
+}
+
+func (view *historyWatch) update(next historySnapshot) (historyUpdate, bool) {
+	update := historyUpdate{Event: "history.update", Subscription: view.subscription, Revision: view.revision + 1}
+	prior := view.snapshot
+	next.DigestVersion = prior.DigestVersion
+	previous := make(map[int64]historyMessage, len(prior.Messages))
+	for _, message := range prior.Messages {
+		previous[message.Seq] = message
+	}
+	for _, message := range next.Messages {
+		before, exists := previous[message.Seq]
+		delete(previous, message.Seq)
+		if exists && before.equal(message) {
+			continue
+		}
+		change := historyMessageUpdate{Seq: message.Seq}
+		if exists && strings.HasPrefix(message.Text, before.Text) {
+			change.Append = message.Text[len(before.Text):]
+			before.Text, message.Text = "", ""
+			if !before.equal(message) {
+				change.Message, change.KeepText = &message, true
+			}
+		} else {
+			change.Message = &message
+		}
+		update.Messages = append(update.Messages, change)
+	}
+	for seq := range previous {
+		update.Removed = append(update.Removed, seq)
+	}
+	if !slices.Equal(prior.Approvals, next.Approvals) {
+		update.Approvals = &next.Approvals
+	}
+	if prior.Project != next.Project {
+		update.Project = &next.Project
+	}
+	if prior.Busy != next.Busy {
+		update.Busy = &next.Busy
+	}
+	if prior.More != next.More {
+		update.More = &next.More
+	}
+	changed := len(update.Messages) > 0 || len(update.Removed) > 0 ||
+		update.Approvals != nil || update.Project != nil || update.Busy != nil || update.More != nil
+	// Approval text must match the pending command before the browser enables execution.
+	if changed && (!next.Busy || len(next.Approvals) > 0) {
+		update.Digest = next.digest()
+	}
+	return update, changed
+}
+
+func (p *peer) startHistoryWatch(chat string, response historyWatchResponse) {
+	p.mu.Lock()
+	p.history = newHistoryWatch(chat, response.Subscription, 0, response.History, response.Digest)
+	p.mu.Unlock()
+	// Catch updates that arrived between reading the initial page and sending it.
+	p.queueUpdate()
+}
+
+func (p *peer) checkHistory(chat, subscription string) map[string]any {
+	p.mu.Lock()
+	view := p.history
+	p.mu.Unlock()
+	if view == nil || view.chat != chat || view.subscription != subscription {
+		return map[string]any{"subscription": subscription, "reset": true}
+	}
+	p.queueUpdate()
+	return map[string]any{"subscription": subscription, "revision": view.revision, "digest": view.checksum()}
+}
+
+func (p *peer) sendHistoryUpdate() {
+	p.mu.Lock()
+	route, view := p.active, p.history
+	p.mu.Unlock()
+	if route == "" || view == nil {
+		return
+	}
+	if err := p.revalidate(); err != nil {
+		p.resetHistoryWatch(route, view)
+		return
+	}
+	next, err := p.a.historySnapshot(p.ctx, view.chat, 0)
+	if err != nil {
+		p.resetHistoryWatch(route, view)
+		return
+	}
+	update, changed := view.update(next)
+	if !changed {
+		return
+	}
+	p.mu.Lock()
+	current := p.history == view
+	route = p.active
+	p.mu.Unlock()
+	if !current || route == "" {
+		return
+	}
+	if err := p.send(route, update); err != nil {
+		p.disconnectHistoryPeer()
+		return
+	}
+	p.mu.Lock()
+	if p.history == view {
+		next.DigestVersion = view.snapshot.DigestVersion
+		p.history = newHistoryWatch(view.chat, view.subscription, update.Revision, next, update.Digest)
+	}
+	p.mu.Unlock()
+}
+
+func (p *peer) resetHistoryWatch(route string, view *historyWatch) {
+	p.mu.Lock()
+	if p.history != view || p.active != route {
+		p.mu.Unlock()
+		return
+	}
+	p.history = nil
+	p.mu.Unlock()
+	if err := p.send(route, map[string]string{"event": "history.reset", "subscription": view.subscription}); err != nil {
+		p.disconnectHistoryPeer()
+	}
+}
+
+func (p *peer) disconnectHistoryPeer() {
+	p.close()
+	if !p.local {
+		_ = p.signal.send(packet{Kind: "leave", Peer: p.id})
+	}
+}

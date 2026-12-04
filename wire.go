@@ -1,0 +1,178 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/vmihailenco/msgpack/v5"
+)
+
+var b64 = base64.RawURLEncoding
+
+const wireLimit = 16 << 20
+
+var errWireLimit = errors.New("WebSocket packet exceeds the wire limit")
+
+func randomID(size int) string {
+	b := make([]byte, size)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return b64.EncodeToString(b)
+}
+
+type packet struct {
+	Installation *deviceInstallation `json:"installation,omitempty"`
+	RemoteRevoke bool                `json:"remoteRevoke,omitempty"`
+	Lease        string              `json:"lease,omitempty"`
+	Kind         string              `json:"kind"`
+	Device       string              `json:"device,omitempty"`
+	Pub          string              `json:"pub,omitempty"`
+	Peer         string              `json:"peer,omitempty"`
+	Name         string              `json:"name,omitempty"`
+	Owner        int64               `json:"owner,omitempty"`
+	Token        string              `json:"token,omitempty"`
+	Body         string              `json:"body,omitempty"`
+	Code         string              `json:"code,omitempty"`
+	Error        string              `json:"error,omitempty"`
+}
+type socket struct {
+	conn *websocket.Conn
+}
+
+func wrap(c *websocket.Conn) *socket { c.SetReadLimit(wireLimit); return &socket{conn: c} }
+func (s *socket) sendBox(peer string, data []byte) error {
+	if b64.EncodedLen(len(data)) > wireLimit {
+		return errWireLimit
+	}
+	return s.send(packet{Kind: "box", Peer: peer, Body: b64.EncodeToString(data)})
+}
+
+func (s *socket) send(p packet) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	if len(b) > wireLimit {
+		return errWireLimit
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return s.conn.Write(ctx, websocket.MessageText, b)
+}
+func (s *socket) read(ctx context.Context) (packet, error) {
+	var p packet
+	kind, data, err := s.conn.Read(ctx)
+	if err == nil {
+		if kind != websocket.MessageText {
+			return p, errors.New("无效的 WebSocket 帧类型")
+		}
+		err = json.Unmarshal(data, &p)
+	}
+	return p, err
+}
+func (s *socket) first(ctx context.Context) (packet, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	return s.read(ctx)
+}
+func (s *socket) close() { s.conn.CloseNow() }
+func (s *socket) heartbeat(ctx context.Context) {
+	t := time.NewTicker(25 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c, done := context.WithTimeout(ctx, 8*time.Second)
+			err := s.conn.Ping(c)
+			done()
+			if err != nil {
+				s.close()
+				return
+			}
+		}
+	}
+}
+
+// Each browser connection uses a fresh ephemeral key. Direction-specific keys also
+// keep the cloud's device-registration challenge separate from application traffic.
+type channelKeys struct{ send, receive cipher.AEAD }
+
+func keysFor(private *ecdh.PrivateKey, peer, scope string, initiator bool) (channelKeys, error) {
+	raw, err := b64.DecodeString(peer)
+	if err != nil {
+		return channelKeys{}, err
+	}
+	public, err := ecdh.X25519().NewPublicKey(raw)
+	if err != nil {
+		return channelKeys{}, err
+	}
+	secret, err := private.ECDH(public)
+	if err != nil {
+		return channelKeys{}, err
+	}
+	makeKey := func(direction string) (cipher.AEAD, error) {
+		key, e := hkdf.Key(sha256.New, secret, []byte("iagent-browser/v1"), scope+"/"+direction, 32)
+		if e != nil {
+			return nil, e
+		}
+		block, e := aes.NewCipher(key)
+		if e != nil {
+			return nil, e
+		}
+		return cipher.NewGCM(block)
+	}
+	outgoing, err := makeKey("out")
+	if err != nil {
+		return channelKeys{}, err
+	}
+	incoming, err := makeKey("in")
+	if !initiator {
+		outgoing, incoming = incoming, outgoing
+	}
+	return channelKeys{outgoing, incoming}, err
+}
+func (k channelKeys) seal(data []byte) []byte {
+	nonce := make([]byte, k.send.NonceSize())
+	rand.Read(nonce)
+	return k.send.Seal(nonce, nonce, data, nil)
+}
+func (k channelKeys) open(data []byte) ([]byte, error) {
+	n := k.receive.NonceSize()
+	if len(data) < n {
+		return nil, errors.New("无效的加密帧")
+	}
+	return k.receive.Open(nil, data[:n], data[n:], nil)
+}
+func pack(v any) ([]byte, error) {
+	var b bytes.Buffer
+	e := msgpack.NewEncoder(&b)
+	e.SetCustomStructTag("json")
+	err := e.Encode(v)
+	return b.Bytes(), err
+}
+func unpack(data []byte, v any) error {
+	d := msgpack.NewDecoder(bytes.NewReader(data))
+	d.SetCustomStructTag("json")
+	return d.Decode(v)
+}
+func jsonReply(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(value)
+}

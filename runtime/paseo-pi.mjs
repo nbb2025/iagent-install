@@ -1,0 +1,132 @@
+import { mkdirSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
+import { InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai'
+import {
+  createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices,
+  ModelRuntime, runRpcMode, SessionManager, SettingsManager,
+} from '@earendil-works/pi-coding-agent'
+import { piModel, protocolBase, supportsNativeWebSearch } from './coding-models.mjs'
+import { modelSource, paseoReplySession } from './reply-source.mjs'
+import { policyPrompt } from './run-settings.mjs'
+import { createDeviceExtensions } from './device-extensions.mjs'
+import { Type } from 'typebox'
+import { defineProjectTools } from './project-tools.mjs'
+
+const bridge = process.env.IAGENT_PASEO_BRIDGE
+const credential = process.env.IAGENT_PASEO_CREDENTIAL
+const data = process.env.IAGENT_PASEO_PI_HOME
+if (!bridge || !credential || !data) throw new Error('请通过 iAgent 设备服务启动')
+
+const cwd = process.cwd()
+const chat = process.env.IAGENT_PASEO_CHAT
+const directory = join(data, 'sessions')
+mkdirSync(directory, { recursive: true, mode: 0o700 })
+const flags = process.argv.slice(2)
+const index = flags.indexOf('--session')
+let manager
+if (index >= 0) {
+  const file = realpathSync(resolve(flags[index + 1]))
+  const name = relative(realpathSync(directory), file)
+  if (!name || name.startsWith('..') || isAbsolute(name)) throw new Error('会话文件必须位于 iAgent 会话目录内')
+  manager = SessionManager.open(file, directory, cwd)
+} else {
+  manager = chat && !flags.includes('--no-session') ? SessionManager.create(cwd, directory) : SessionManager.inMemory(cwd)
+}
+
+// The daemon passes its entry-capture extension explicitly on the Pi command line.
+const extensions = flags.flatMap((flag, i) => flag === '--extension' ? [flags[i + 1]] : [])
+if (extensions.some(path => !path || !isAbsolute(path))) throw new Error('扩展文件必须使用绝对路径')
+const config = chat ? await fetch(`${bridge}/${chat}/config`, { headers: { Authorization: `Bearer ${credential}` } }).then(async response => {
+  if (!response.ok) throw new Error('无法读取设备上的会话配置')
+  return response.json()
+}) : {}
+const run = config.state || { mode:'agent', permission:'edits', thinking:'omit' }
+const runtime = await ModelRuntime.create({
+  credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
+  modelsPath: null, refreshOnCreate: false,
+})
+const upstream = piModel(config.model || {id:'responses',name:'iAgent Responses',api:'openai-responses'})
+const baseUrl = protocolBase(`${bridge}/${chat || 'probe'}`, upstream.api)
+runtime.registerProvider('iagent-workspace', {
+  name: 'iAgent', baseUrl, api: upstream.api, models: [{...upstream, baseUrl}],
+})
+await runtime.setRuntimeApiKey('iagent-workspace', credential)
+const model = runtime.getModel('iagent-workspace', upstream.id)
+const project = process.env.IAGENT_PASEO_PROJECT || ''
+const seenRules = new Map()
+async function invoke(tool, args, signal) {
+  const pathTool = ['list_files','read_file','write_file','edit_file','make_directory'].includes(tool)
+  let rules
+  if (pathTool && typeof args.path === 'string') {
+    const dir = tool === 'list_files' ? args.path : args.path.split('/').slice(0, -1).join('/')
+    if (dir && dir !== '.') {
+      const text = await invokeDevice('project.instructions', {path:dir}, signal)
+      if (text && seenRules.get(dir) !== text) {
+        seenRules.set(dir,text)
+        if (!['read_file','list_files'].includes(tool)) {
+          throw new Error('先阅读当前子目录的项目约定，再执行此操作。\n' + text)
+        }
+        rules = text
+      }
+    }
+  }
+  const result = await invokeDevice(tool,args,signal)
+  return rules ? { result, projectInstructions: rules } : result
+}
+async function invokeDevice(tool, args, signal) {
+  const response = await fetch(`${bridge}/${chat}/tool`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${credential}` },
+    body: JSON.stringify({ tool, args }), signal,
+  })
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.error || '项目工具执行失败')
+  return result.value
+}
+const addons = createDeviceExtensions(data).forPi(project,cwd,invoke)
+const askUser = {
+  name:'ask_user', label:'向用户提问', description:'Ask the user a focused question and wait for their answer. A free text answer is always available.',
+  parameters:Type.Object({command:Type.String({minLength:1,maxLength:1000}), options:Type.Optional(Type.Array(Type.String({minLength:1,maxLength:120}),{maxItems:8}))}),
+  async execute(_,args,signal) {
+    const value = await invoke('ask_user',args,signal)
+    return {content:[{type:'text',text:value.answer}],details:{}}
+  },
+}
+const webSearchTool = {
+  name: 'web_search', label: '联网搜索',
+  description: 'Search the live web using the active model provider native web search and return concise findings with source URLs.',
+  parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 500 }) }, { additionalProperties: false }),
+  async execute(_, args, signal) {
+    const response = await fetch(`${bridge}/${chat}/web_search`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${credential}` },
+      body: JSON.stringify({ query: args.query }), signal,
+    })
+    const { value, error } = await response.json()
+    if (!response.ok) throw new Error(error || '联网搜索失败')
+    return { content: [{ type: 'text', text: JSON.stringify(value) }], details: { query: args.query, citations: value.citations || [] } }
+  },
+}
+const availableTools = [...(chat ? [askUser] : []), ...(chat && project ? defineProjectTools(invoke) : []), ...(chat ? addons.tools : [])]
+if (chat && run.webSearch !== false && supportsNativeWebSearch(config.model || upstream)) availableTools.push(webSearchTool)
+const tools = run.mode === 'plan' ? availableTools.filter(tool => ['read_file','list_files','read_skill','ask_user','web_search'].includes(tool.name)) : availableTools
+
+const host = await createAgentSessionRuntime(async target => {
+  const services = await createAgentSessionServices({
+    ...target, modelRuntime: runtime,
+    settingsManager: SettingsManager.inMemory({ retry: { enabled: false } }),
+    resourceLoaderOptions: {
+      additionalExtensionPaths: extensions, additionalSkillPaths: chat ? addons.skillPaths : [],
+      noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+      systemPrompt: policyPrompt(run),
+      appendSystemPrompt: [],
+    },
+  })
+  const extensionErrors = services.resourceLoader.getExtensions().errors
+  if (extensionErrors.length) throw new Error(extensionErrors.map(({ error }) => error).join('\n'))
+  const result = await createAgentSessionFromServices({
+    services, sessionManager: target.sessionManager, model, thinkingLevel: run.thinking === 'omit' ? 'off' : run.thinking,
+    tools: tools.map(tool => tool.name), customTools: tools,
+  })
+  addons.note(chat, services.resourceLoader.getSkills().skills.map(skill => skill.name), result.session.getActiveToolNames(), run.mode)
+  return { ...result, session: paseoReplySession(result.session, modelSource(config.model || upstream)), services, diagnostics: [] }
+}, { cwd, agentDir: data, sessionManager: manager })
+await runRpcMode(host)
