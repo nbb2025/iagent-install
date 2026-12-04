@@ -55,8 +55,8 @@ async function waitFor(probe, description) {
   throw new Error('Timed out waiting for ' + description)
 }
 
-async function start(binary, args, env) {
-  const child = spawn(binary, args, { cwd: repo, env: { ...process.env, ...env }, stdio: 'ignore' })
+async function start(binary, args, env, cwd = repo) {
+  const child = spawn(binary, args, { cwd, env: { ...process.env, ...env }, stdio: 'ignore' })
   await once(child, 'spawn')
   return child
 }
@@ -77,6 +77,8 @@ export async function withMobileWorkbench(run, { deferEnrollment = false, device
   await access(join(sourceDist, 'index.html'))
   const root = await mkdtemp(join(tmpdir(), 'iagent-mobile-workbench-'))
   const dist = join(root, 'dist')
+  const packagedRuntime = process.env.IAGENT_TEST_RUNTIME_ARCHIVE
+  const entry = join(packagedRuntime ? root : repo, 'runtime/paseo.mjs')
   const suffix = process.platform === 'win32' ? '.exe' : ''
   const devices = deviceNames.map((deviceName, index) => {
     const partition = index ? '-' + (index + 1) : ''
@@ -93,6 +95,7 @@ export async function withMobileWorkbench(run, { deferEnrollment = false, device
   let web, main, database
   try {
     await Promise.all([cp(sourceDist, dist, { recursive: true }), ...devices.map(device => mkdir(device.workspace))])
+    if (packagedRuntime) await exec('tar', ['-xzf', resolve(packagedRuntime), '-C', root])
     const [hubPort, sitePort, ...localPorts] = await loopbackPorts(2 + devices.length)
     const [setupPort, ...instancePorts] = await loopbackLockPorts(1 + devices.length)
     const hub = 'http://127.0.0.1:' + hubPort, site = 'http://127.0.0.1:' + sitePort
@@ -139,8 +142,8 @@ export async function withMobileWorkbench(run, { deferEnrollment = false, device
       }
       const restartAgent = async () => {
         await stop(device.process)
-        device.process = await start(binary, ['agent', '-web', hub, '-data', data, '-runtime', join(repo, 'runtime/paseo.mjs'),
-          '-workspace-root', workspace, '-name', deviceName])
+        device.process = await start(binary, ['agent', '-web', hub, '-data', data, '-runtime', entry,
+          '-workspace-root', workspace, '-name', deviceName], undefined, packagedRuntime ? root : repo)
         await waitFor(async () => (await (await fetch(site + '/site-api/coding/devices', { headers })).json()).some(d => d.name === deviceName && d.online !== false), 'online device ' + deviceName)
       }
       return { workspace, data, deviceName, enrollDevice, restartAgent, binary, localPort: localPorts[index] }

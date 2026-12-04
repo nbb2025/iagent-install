@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync, linkSync, unlinkSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync, linkSync, unlinkSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { imageType } from './image-generation.mjs'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
@@ -46,6 +47,25 @@ export function messageAttachments(home) {
       if (error.code !== 'EEXIST') throw error
       if (JSON.stringify(read(q.chat,q.turn)) !== JSON.stringify(record)) throw new Error('本轮附件已变更，请重新发送')
     } finally { unlinkSync(tmp) }
+    // Supply local paths alongside supported image attachments so an edit can
+    // use the original bytes from this session.
+    const imageDir = join(realpathSync(home), 'message-files', q.chat, q.turn)
+    for (const [index, f] of files.entries()) {
+      if (f.type !== 'image') continue
+      const data = Buffer.from(f.data, 'base64')
+      let format
+      try { format = imageType(data) } catch { continue }
+      mkdirSync(imageDir, { recursive: true, mode: 0o700 })
+      if (realpathSync(imageDir) !== imageDir) throw new Error('会话附件目录无效')
+      const path = join(imageDir, index + '.' + format.extension)
+      const imageTemp = path + '.' + randomUUID()
+      writeFileSync(imageTemp, data, { mode: 0o600, flag: 'wx' })
+      try { linkSync(imageTemp, path) }
+      catch (error) {
+        if (error.code !== 'EEXIST' || realpathSync(path) !== path || !readFileSync(path).equals(data)) throw error
+      } finally { unlinkSync(imageTemp) }
+      attachments.push({ type: 'text', mimeType: 'text/plain', title: f.name, text: '生图参考图本机路径 · ' + path })
+    }
     previews.delete(file)
     return { images, attachments }
   }

@@ -30,7 +30,10 @@ func TestOversizedRelayReplyKeepsBothPeersConnected(t *testing.T) {
 import { createInterface } from 'node:readline';
 createInterface({ input: process.stdin }).on('line', line => {
   const q = JSON.parse(line);
-  send({ id: q.id, value: 'x'.repeat(13 << 20) });
+  const value = q.op === 'chat.generatedImage'
+    ? { name: 'generated-a.png', data: 'x'.repeat(Math.ceil((16 << 20) / 3) * 4) }
+    : 'x'.repeat(13 << 20);
+  send({ id: q.id, value });
 });
 `, nil)
 	account := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,9 +61,9 @@ createInterface({ input: process.stdin }).on('line', line => {
 	h := &hub{api: newUpstream(account.URL), registry: registry, devices: make(map[string]*onlineDevice)}
 	site := httptest.NewServer(h.handler())
 	defer site.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	a := &agent{ctx: ctx, store: s, id: device, name: "test", owner: 7, connectURL: site.URL, webClient: site.Client(),
-		api: h.api, peers: make(map[string]*peer), pi: pi}
+		api: h.api, peers: make(map[string]*peer), pi: pi, engine: "paseo"}
 	uplinkDone := make(chan error, 1)
 	go func() { uplinkDone <- a.uplink() }()
 	defer func() {
@@ -145,6 +148,12 @@ createInterface({ input: process.stdin }).on('line', line => {
 	first, second := connect(), connect()
 	if got := first(rpc{Op: "chat.attachment"}); got.Error != "设备响应过大，无法通过中继传输" || got.Value != nil {
 		t.Fatalf("oversized reply: error %q, value %T", got.Error, got.Value)
+	}
+	image := first(rpc{Op: "chat.generatedImage"})
+	value, _ := image.Value.(map[string]any)
+	data, _ := value["data"].(string)
+	if image.Error != "" || len(data) != ((16<<20)+2)/3*4 {
+		t.Fatalf("maximum generated image failed over relay: error=%q value=%T", image.Error, image.Value)
 	}
 	for _, call := range []func(rpc) reply{second, first} {
 		if ping := call(rpc{Op: "diagnostics.ping"}); ping.Error != "" || ping.Value == nil {

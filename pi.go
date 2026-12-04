@@ -5,15 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
 
 const piWriteTimeout = 8 * time.Second
+
+var piReadyTimeout = 60 * time.Second
 
 var errPiExited = errors.New("本机 iAgent 进程已退出")
 
@@ -84,13 +89,37 @@ func (p *piBridge) write(ctx context.Context, line []byte) error {
 	}
 }
 
-func startPi(ctx context.Context, entry, dir, api string, changed func(), activity func(string, string), delta func(streamDelta), timing func(turnTiming), tool func(context.Context, toolInput) (any, error)) (*piBridge, error) {
+func computerBinaryPath(executable, entry string, developer bool) string {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		return ""
+	}
+	name := filepath.Base((installRelease{}).computerExecutable())
+	candidates := []string{filepath.Join(filepath.Dir(executable), name)}
+	if developer {
+		computer := filepath.Join(filepath.Dir(filepath.Dir(entry)), "computer")
+		if info, err := os.Stat(filepath.Join(computer, "Cargo.toml")); err == nil && info.Mode().IsRegular() {
+			candidates = append(candidates, filepath.Join(computer, "target", "release", name))
+		}
+	}
+	for _, path := range candidates {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return path
+		}
+	}
+	return ""
+}
+
+func startPi(ctx context.Context, entry, dir, api, web, computer string, changed func(), activity func(string, string), delta func(streamDelta), timing func(turnTiming), tool func(context.Context, toolInput) (any, error)) (*piBridge, error) {
 	node := os.Getenv(installNodeEnvKey)
 	if node == "" {
 		node = "node"
 	}
 	cmd := exec.CommandContext(ctx, node, entry, dir, api)
 	cmd.Stderr = os.Stderr
+	cmd.Env = append(cmd.Environ(), "IAGENT_WEB_ORIGIN="+web, "IAGENT_COMPUTER_BIN="+computer)
+	if _, configured := os.LookupEnv("NODE_COMPILE_CACHE"); !configured {
+		cmd.Env = append(cmd.Env, "NODE_COMPILE_CACHE="+filepath.Join(dir, "node-compile-cache"))
+	}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -101,6 +130,7 @@ func startPi(ctx context.Context, entry, dir, api string, changed func(), activi
 	if err != nil {
 		return nil, err
 	}
+	started := time.Now()
 	if err = cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -111,9 +141,12 @@ func startPi(ctx context.Context, entry, dir, api string, changed func(), activi
 	p := newPiBridge(in, abort)
 	toolsCtx, stopTools := context.WithCancel(ctx)
 	jobs := make(map[string]context.CancelFunc)
+	startupPhase := "node.start"
+	engine := filepath.Base(entry)
+	fmt.Fprintf(os.Stderr, "iAgent runtime %s: %s\n", engine, startupPhase)
 	go func() {
 		scanner := bufio.NewScanner(out)
-		scanner.Buffer(make([]byte, 8192), wireLimit)
+		scanner.Buffer(make([]byte, 8192), largeWireLimit)
 		for scanner.Scan() {
 			var r piResult
 			if json.Unmarshal(scanner.Bytes(), &r) != nil {
@@ -121,7 +154,18 @@ func startPi(ctx context.Context, entry, dir, api string, changed func(), activi
 			}
 			switch r.Event {
 			case "ready":
+				fmt.Fprintf(os.Stderr, "iAgent runtime %s: ready after %s\n", engine, time.Since(started).Round(time.Millisecond))
 				close(p.ready)
+			case "startup":
+				if phase, ok := r.Value.(string); ok && phase != "" {
+					p.mu.Lock()
+					previous := startupPhase
+					startupPhase = phase
+					p.mu.Unlock()
+					if previous != phase {
+						fmt.Fprintf(os.Stderr, "iAgent runtime %s: %s after %s\n", engine, phase, time.Since(started).Round(time.Millisecond))
+					}
+				}
 			case "changed":
 				changed()
 			case "tool":
@@ -195,7 +239,10 @@ func startPi(ctx context.Context, entry, dir, api string, changed func(), activi
 		return p, nil
 	case <-p.done:
 		return nil, errors.New("iAgent 启动失败，请安装项目的 Node 依赖")
-	case <-time.After(20 * time.Second):
+	case <-time.After(piReadyTimeout):
+		p.mu.Lock()
+		phase := startupPhase
+		p.mu.Unlock()
 		_ = in.Close()
 		select {
 		case <-p.done:
@@ -203,7 +250,7 @@ func startPi(ctx context.Context, entry, dir, api string, changed func(), activi
 			abort()
 			<-p.done
 		}
-		return nil, errors.New("iAgent 启动超时")
+		return nil, fmt.Errorf("iAgent 启动超时（阶段：%s）", phase)
 	}
 }
 func (p *piBridge) call(ctx context.Context, op string, args map[string]any) (any, error) {

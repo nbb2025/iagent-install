@@ -9,12 +9,18 @@ unset IAGENT_BIND_KEY IAGENT_UPDATE IAGENT_CODING_CONTROL
 site=${1:?缺少工作台地址}
 pin=${2:-}
 cnb_base=${IAGENT_CNB_BASE:-https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download}
-site_host=${site#*://}
-site_host=${site_host%%/*}
-case "$site_host" in
-  localhost|localhost:*|127.0.0.1|127.0.0.1:*|"[::1]"|"[::1]":*) is_loopback=1 ;;
-  *) is_loopback=0 ;;
+site_authority=${site#https://}
+site_authority=${site_authority%%/*}
+site_host=$(printf '%s' "${site_authority%%:*}" | tr '[:upper:]' '[:lower:]')
+case "$site" in
+  https://*) case "$site_authority" in *@*) site_host= ;; esac ;;
+  *) site_host= ;;
 esac
+use_cnb=0
+if [ -z "$pin" ] && [ "${IAGENT_INSTALL_SOURCE:-}" != site ] &&
+  { [ "$site_host" = ai.iagent.dev ] || [ "${IAGENT_INSTALL_SOURCE:-}" = cnb ] || [ -n "${IAGENT_CNB_BASE:-}" ]; }; then
+  use_cnb=1
+fi
 case "$(uname -s)" in Darwin) os=darwin ;; Linux) os=linux ;; *) echo '此安装命令支持 macOS 和 Linux。' >&2; exit 1 ;; esac
 case "$(uname -m)" in arm64|aarch64) arch=arm64; node_arch=arm64 ;; x86_64|amd64) arch=amd64; node_arch=x64 ;; *) echo '此安装命令需要 ARM64 或 x86-64。' >&2; exit 1 ;; esac
 base=${XDG_DATA_HOME:-"$HOME/.local/share"}/iagent-browser
@@ -23,7 +29,15 @@ if [ -f "$location" ]; then IFS= read -r base < "$location"; fi
 case "$base" in /*) ;; *) echo 'Agent 安装目录必须是绝对路径' >&2; exit 1;; esac
 mkdir -p "$base/releases"
 tmp=$(mktemp -d "$base/.install.$$-XXXXXXXX")
-trap 'rm -rf "$tmp" || :' EXIT
+node_probe_pids=
+stop_node_probes() {
+  if [ -n "$node_probe_pids" ]; then
+    kill $node_probe_pids 2>/dev/null || :
+    wait $node_probe_pids 2>/dev/null || :
+    node_probe_pids=
+  fi
+}
+trap 'stop_node_probes; rm -rf "$tmp" || :' EXIT
 trap 'exit 1' HUP INT TERM
 download() {
   if [ -t 2 ]; then
@@ -44,9 +58,9 @@ fetch_asset() {
   name=$1
   dest=$2
   expected_sha=$3
-  if [ "$control" = 1 ] || { [ -z "$pin" ] && { [ "${IAGENT_INSTALL_SOURCE:-}" = cnb ] || { [ "$is_loopback" = 0 ] && [ "${IAGENT_INSTALL_SOURCE:-}" != site ]; }; } && [ -n "$cnb_base" ]; }; then
+  if [ "$use_cnb" = 1 ]; then
     printf '  正在下载 %s\n' "$name" >&2
-    download -L "$cnb_base/$name" -o "$dest"
+    download -L "${cnb_base%/}/$name" -o "$dest"
     verify "$dest" "$expected_sha"
     return 0
   fi
@@ -85,7 +99,18 @@ if [ "${#code_sha}" = 64 ] && [ "${#deps_sha}" = 64 ]; then
   fi
 fi
 [ "${#agent_sha}" = 64 ] && [ "${#runtime_sha}" = 64 ] || { echo '工作台安装包清单无效' >&2; exit 1; }
-version="$agent_sha-$runtime_sha"
+computer_asset=
+computer_sha=
+if [ "$os" = darwin ]; then
+  computer_asset="computer-darwin-$arch"
+  computer_sha=$(digest "$computer_asset")
+fi
+release_runtime_sha=$runtime_sha
+if [ -n "$computer_sha" ]; then
+  printf '%s %s' "$runtime_sha" "$computer_sha" > "$tmp/release-digests"
+  release_runtime_sha=$(hash_file "$tmp/release-digests")
+fi
+version="$agent_sha-$release_runtime_sha"
 release="$base/releases/$version"
 installer="$release/agent"
 staging=
@@ -93,10 +118,10 @@ printf '%s\n' '[2/6] 准备 Agent 主程序' >&2
 if [ ! -d "$release" ]; then
   installer="$tmp/agent"
   current=
-  if [ "$split" = 1 ] && [ -f "$base/current" ]; then
+  if [ -f "$base/current" ]; then
     IFS= read -r current < "$base/current" || current=
   fi
-  if [ -n "$current" ] && [ -f "$current/agent" ] && [ "$(hash_file "$current/agent")" = "$agent_sha" ]; then
+  if [ "$split" = 1 ] && [ -n "$current" ] && [ -f "$current/agent" ] && [ "$(hash_file "$current/agent")" = "$agent_sha" ]; then
     printf '%s\n' '  复用已校验的本地 Agent 主程序' >&2
     cp "$current/agent" "$installer"
   else
@@ -135,6 +160,15 @@ if [ ! -d "$release" ]; then
     tar -xzf "$tmp/runtime.tgz" -C "$build"
     rm -f "$tmp/runtime.tgz" || :
   fi
+  if [ -n "$computer_sha" ]; then
+    if [ -n "$current" ] && [ -f "$current/iagent-computer" ] && [ "$(hash_file "$current/iagent-computer")" = "$computer_sha" ]; then
+      cp "$current/iagent-computer" "$build/iagent-computer"
+    else
+      fetch_asset "$computer_asset" "$build/iagent-computer" "$computer_sha"
+    fi
+    verify "$build/iagent-computer" "$computer_sha"
+    chmod 700 "$build/iagent-computer"
+  fi
 else
   printf '%s\n' '  复用已安装的 Agent 主程序' '[3/6] 复用已安装的运行时组件' >&2
 fi
@@ -145,6 +179,26 @@ node_dist="node-v24.21.0-$os-$node_arch"
 node_dir="$base/$node_dist"
 node_usable() {
   [ -x "$1" ] && "$1" -e 'const [m,n]=process.versions.node.split(".").map(Number);process.exit(m>22 || (m===22 && n>=19) ? 0 : 1)' 2>/dev/null
+}
+probe_node_mirror() {
+  probe_pid=
+  probe_cancelled=0
+  cancel_node_probe() {
+    # TERM can arrive before the background curl PID has been assigned.
+    if [ -z "$probe_pid" ]; then probe_cancelled=1; return; fi
+    kill "$probe_pid" 2>/dev/null || :
+    wait "$probe_pid" 2>/dev/null || :
+    exit 1
+  }
+  trap cancel_node_probe TERM
+  curl -fsI -L --connect-timeout 2 --max-time 3 "$1/$node_dist.tar.gz" >/dev/null 2>&1 &
+  probe_pid=$!
+  if [ "$probe_cancelled" = 1 ]; then cancel_node_probe; fi
+  if wait "$probe_pid"; then
+    # Noclobber lets only the first successful probe publish its URL.
+    set -C
+    printf '%s\n' "$1" 2>/dev/null > "$tmp/node-route" || :
+  fi
 }
 node_path="$node_dir/bin/node"
 if node_usable "$node_path"; then
@@ -159,18 +213,32 @@ else
     linux-x64) node_sha=6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff ;;
   esac
   printf '%s\n' '  正在下载便携版 Node.js' >&2
-  rm -f "$tmp/node-route"
-  (
-    (curl -fsSI --connect-timeout 1 --max-time 2 "https://nodejs.org/dist/v24.21.0/SHASUMS256.txt" >/dev/null 2>&1 && printf 'global\n' >> "$tmp/node-route") &
-    p1=$!
-    (curl -fsSI --connect-timeout 1 --max-time 2 "https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0/SHASUMS256.txt" >/dev/null 2>&1 && printf 'cn\n' >> "$tmp/node-route") &
-    p2=$!
-    wait "$p1" "$p2" 2>/dev/null || :
-  )
-  if [ "$(head -n 1 "$tmp/node-route" 2>/dev/null || :)" = global ]; then
-    node_mirrors="https://nodejs.org/dist/v24.21.0 https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0 https://cdn.npmmirror.com/binaries/node/v24.21.0"
-  else
-    node_mirrors="https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0 https://cdn.npmmirror.com/binaries/node/v24.21.0 https://nodejs.org/dist/v24.21.0"
+  node_mirrors="https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0 https://cdn.npmmirror.com/binaries/node/v24.21.0 https://nodejs.org/dist/v24.21.0"
+  probe_interrupted=0
+  trap 'probe_interrupted=1' HUP INT TERM
+  for node_mirror in $node_mirrors; do
+    probe_node_mirror "$node_mirror" &
+    node_probe_pids="$node_probe_pids $!"
+  done
+  trap 'exit 1' HUP INT TERM
+  [ "$probe_interrupted" = 0 ] || exit 1
+  polls=0
+  while [ ! -s "$tmp/node-route" ] && [ "$polls" -lt 128 ]; do
+    probe_running=0
+    for probe_pid in $node_probe_pids; do
+      if kill -0 "$probe_pid" 2>/dev/null; then probe_running=1; break; fi
+    done
+    [ "$probe_running" = 1 ] || break
+    sleep 0.025
+    polls=$((polls + 1))
+  done
+  stop_node_probes
+  if [ -s "$tmp/node-route" ] && IFS= read -r node_winner < "$tmp/node-route"; then
+    fallback_mirrors=$node_mirrors
+    node_mirrors=$node_winner
+    for node_mirror in $fallback_mirrors; do
+      if [ "$node_mirror" != "$node_winner" ]; then node_mirrors="$node_mirrors $node_mirror"; fi
+    done
   fi
   node_ok=0
   for node_mirror in $node_mirrors; do

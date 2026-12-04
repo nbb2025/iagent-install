@@ -43,6 +43,7 @@ type agent struct {
 	webClient                       *http.Client
 	multiRelay                      bool
 	upgradeMu                       sync.Mutex
+	upgradeCapability               upgradeCapability
 	id, name, web, connectURL, stun string
 	origins                         map[string]bool
 	mu                              sync.Mutex
@@ -335,6 +336,7 @@ type rpc struct {
 	Attachments          []messageAttachment `json:"attachments,omitempty"`
 	receivedAt           int64
 	acceptedRoute        bool
+	Capabilities         map[string]any           `json:"capabilities"`
 	Run                  map[string]any           `json:"run"`
 	Project              string                   `json:"project"`
 	Path                 string                   `json:"path"`
@@ -550,6 +552,10 @@ func (p *peer) send(route string, value any) error {
 // Only responses and notifications can travel back over a surviving path.
 // Route activation and signaling must prove the specific transport they use.
 func (p *peer) sendValue(route string, value any, fallback bool) error {
+	return p.sendValueWithLimit(route, value, fallback, wireLimit)
+}
+
+func (p *peer) sendValueWithLimit(route string, value any, fallback bool, limit int) error {
 	plain, err := pack(value)
 	if err != nil {
 		return err
@@ -559,7 +565,7 @@ func (p *peer) sendValue(route string, value any, fallback bool) error {
 	link := p.rtc
 	p.mu.Unlock()
 	sendSignal := func() error {
-		return p.signal.sendBox(p.id, data)
+		return p.signal.sendBoxLimit(p.id, data, limit)
 	}
 	if route == "rtc" {
 		err := errors.New("直连已断开")
@@ -689,7 +695,7 @@ func (p *peer) process() {
 			switch q.Op {
 			case "offer", "ice.candidate", "activate", "route.barrier":
 				target = p.transportOps
-			case "command.decide", "diagnostics.ping":
+			case "command.decide", "diagnostics.ping", "computer.stop":
 				target = p.controls
 			case "models.sync", "models":
 				target = p.catalogOps
@@ -699,7 +705,7 @@ func (p *peer) process() {
 			case "state", "run.get", "files.list", "files.read", "git.status", "git.diff",
 				"worktree.list", "worktree.mergePreview", "git.branches", "git.prStatus", "scripts.list",
 				"session.queueState", "session.overview", "session.search", "session.message", "session.locate",
-				"extensions.list", "extensions.loaded", "projects.browse", "chat.attachment":
+				"extensions.list", "extensions.get", "extensions.loaded", "projects.browse", "chat.attachment", "capabilities.get", "chat.generatedImage":
 				target = p.readOps
 			}
 			select {
@@ -751,7 +757,11 @@ func (p *peer) respond(requests <-chan queuedRPC) {
 				reply["value"] = value
 			}
 			negotiating := q.Op == "offer" || q.Op == "ice.candidate" || q.Op == "activate" || q.Op == "authorize" || q.Op == "route.barrier"
-			sendErr := p.sendValue(request.route, reply, !negotiating)
+			limit := wireLimit
+			if q.Op == "chat.generatedImage" {
+				limit = largeWireLimit
+			}
+			sendErr := p.sendValueWithLimit(request.route, reply, !negotiating, limit)
 			if upgrade, ok := value.(agentUpgradeReply); ok && upgrade.handoff != nil {
 				go p.a.finishUpgrade(upgrade.handoff, sendErr)
 			}
@@ -789,14 +799,14 @@ func (p *peer) revalidate() error {
 	if p.user == 0 {
 		return errors.New("请先绑定并登录设备")
 	}
-	if time.Since(p.validated) <= 2*time.Minute {
+	if time.Since(p.validated) < whoCacheTTL {
 		return nil
 	}
 	u, err := p.a.api.who(p.ctx, p.token)
 	if err != nil || u.ID != p.user {
 		return errors.New("登录已失效，请重新连接设备")
 	}
-	p.validated = time.Now()
+	p.validated = u.checked
 	return nil
 }
 
@@ -832,7 +842,7 @@ func (p *peer) call(q rpc, route string) (any, error) {
 		}
 		p.user = u.ID
 		p.token = q.Token
-		p.validated = time.Now()
+		p.validated = u.checked
 		return reply, nil
 	}
 	if err := p.revalidate(); err != nil {
@@ -1002,17 +1012,13 @@ func (p *peer) call(q rpc, route string) (any, error) {
 			return nil, err
 		}
 		choice := a.store.get("choice")
-		selfUpgrade := false
-		if a.control != nil && a.store != nil {
-			_, _, err := resolveCurrentInstallation(a.control.status, a.store.dir)
-			selfUpgrade = err == nil
-		}
 		return map[string]any{
 			"activity": a.activitySnapshot(), "chats": chats, "choice": choice, "storage": a.store.path, "device": a.name,
 			"projects": a.projects.projects(), "workspaceVersion": 2, "defaultPath": a.projects.defaultPath, "engine": a.engine,
 			"gitReview": true, "gitWrite": true, "gitWorktrees": true, "gitBranches": true, "projectScripts": true,
+			"imageGeneration": a.engine == "paseo", "computerUse": a.engine == "paseo",
 			"chatAttachments": a.engine == "paseo", "deviceManagement": a.engine == "paseo", "deviceImports": a.engine == "paseo", "webSearch": a.engine == "paseo",
-			"selfUpgrade": selfUpgrade, "sessionTools": a.engine == "paseo", "forkBySeq": a.engine == "paseo", "terminalList": true, "terminalCommands": true, "historyUpdates": true, "historyIntegrity": 1,
+			"selfUpgrade": a.canSelfUpgrade(), "sessionTools": a.engine == "paseo", "forkBySeq": a.engine == "paseo", "terminalList": true, "terminalCommands": true, "historyUpdates": true, "historyIntegrity": 1,
 		}, nil
 	case "history.watch", "history.check":
 		if len(q.Chat) != 36 || q.Subscription == "" || len(q.Subscription) > 100 {
@@ -1064,6 +1070,11 @@ func (p *peer) call(q rpc, route string) (any, error) {
 			a.stateChanged()
 		}
 		return value, err
+	case "capabilities.get", "capabilities.set", "computer.permission", "computer.stop", "chat.generatedImage":
+		if a.engine != "paseo" {
+			return nil, errors.New("请先升级 iAgent 设备端")
+		}
+		return a.pi.call(p.ctx, q.Op, map[string]any{"chat": q.Chat, "path": q.Path, "capabilities": q.Capabilities})
 	case "chat.attachment":
 		return a.pi.call(p.ctx, q.Op, map[string]any{"chat": q.Chat, "turn": q.Turn, "index": q.Offset})
 	case "choose", "send", "goal.resume", "plan.execute", "session.compact", "session.deliver":

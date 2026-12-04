@@ -1,10 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, rmSync } from 'node:fs'
 import { RunSettings, configFingerprint } from './run-settings.mjs'
-import { describeModel } from './coding-models.mjs'
 import { installPaseoReplyHistory, isDuplicateReplyError, isReplyId, modelSource } from './reply-source.mjs'
-import { bridgeRoute, bridgeRequest, hasTextDelta } from './model-bridge.mjs'
-import { executeNativeWebSearch, WebSearchError } from './web-search.mjs'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -13,17 +10,40 @@ import { Readable, Transform } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
-import { createPaseoDaemon, createRootLogger, hashDaemonPassword } from '@getpaseo/server'
-import { createPaseoApi } from '@getpaseo/client'
-import { DaemonClient } from '@getpaseo/client/internal/daemon-client'
 import { messageAttachments } from './message-attachments.mjs'
-import { createSessionTools } from './session-tools.mjs'
 import { createSessionManagement } from './session-management.mjs'
-import { createDeviceExtensions } from './device-extensions.mjs'
+import { createComputerUse } from './computer-use.mjs'
+import { generateImages, readGeneratedImage } from './image-generation.mjs'
 
 if (process.platform !== 'win32') process.umask(0o077)
+const write = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+const startup = phase => write({ event: 'startup', value: phase })
+// Report the phase before loading the Paseo and Pi SDKs.
+startup('imports')
+const [
+  { createPaseoDaemon, createRootLogger, hashDaemonPassword },
+  { createPaseoApi },
+  { DaemonClient },
+  { describeModel },
+  { bridgeRoute, bridgeRequest, hasTextDelta },
+  { executeNativeWebSearch, WebSearchError },
+  { createSessionTools },
+  { createDeviceExtensions },
+] = await Promise.all([
+  import('@getpaseo/server'),
+  import('@getpaseo/client'),
+  import('@getpaseo/client/internal/daemon-client'),
+  import('./coding-models.mjs'),
+  import('./model-bridge.mjs'),
+  import('./web-search.mjs'),
+  import('./session-tools.mjs'),
+  import('./device-extensions.mjs'),
+])
+
+startup('bridge.setup')
 const root = resolve(process.argv[2])
 const api = process.argv[3]
+const webOrigin = process.env.IAGENT_WEB_ORIGIN || api
 const home = join(root, 'paseo')
 const settings = new RunSettings(join(home, 'run-settings'))
 const piHome = join(home, 'pi')
@@ -41,10 +61,10 @@ function recordActivity(chat, phase, value = settings.get(chat)) {
   }
   notifyActivity(chat, phase)
 }
+const capabilities = createComputerUse(piHome, { stopTurn: chat => stopTurn(chat, 'stop') })
 const requests = new Map()
 const running = new Map()
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
-const write = value => process.stdout.write(`${JSON.stringify(value)}\n`)
 let notification
 function changed() {
   if (!notification) notification = setTimeout(() => {
@@ -95,6 +115,28 @@ function invalidateCredentials(request, status) {
   }
 }
 
+function allowsDeviceTools(turn) {
+  return turn.state.mode === 'agent' && !turn.request.compact
+}
+
+function restrictResponsesDeviceTools(body, turn) {
+  const allowed = tool => {
+    if (tool.name === 'generate_images') return allowsDeviceTools(turn)
+    if (tool.name === 'computer_use') return allowsDeviceTools(turn) && turn.deviceTools.computerUse
+    return true
+  }
+  // Responses can replay declarations from the transcript. Remove device
+  // tools there too when the current turn cannot execute them.
+  if (Array.isArray(body.tools)) body.tools = body.tools.filter(allowed)
+  if (Array.isArray(body.input)) {
+    body.input = body.input.flatMap(item => {
+      if (!Array.isArray(item?.tools)) return [item]
+      const tools = item.tools.filter(allowed)
+      return item.type === 'additional_tools' && !tools.length ? [] : [{ ...item, tools }]
+    })
+  }
+}
+
 const bridge = createServer(async (req, res) => {
   const [pathname, query] = req.url.split('?', 2)
   const match = /^\/([^/]+)\/(.+)$/.exec(pathname)
@@ -108,13 +150,18 @@ const bridge = createServer(async (req, res) => {
   if (match?.[2] === 'config' && req.method === 'GET' && uuid.test(match[1])) {
     try {
       const state = settings.get(match[1])
-      return reply(res, 200, { state, model: state.model })
+      return reply(res, 200, { state, model: state.model, deviceTools: await capabilities.toolConfig() })
     } catch (error) { return reply(res, 500, {error:error.message}) }
   }
   if (req.method !== 'POST' || !turn || turn.abort.signal.aborted) return reply(res, 409, { error: '没有正在运行的会话轮次' })
   const webSearch = match[2] === 'web_search'
+  const imageGeneration = match[2] === 'image_generate'
+  const computerUse = match[2] === 'computer_use'
+  if ((imageGeneration || computerUse) && !allowsDeviceTools(turn)) {
+    return reply(res, 403, { error: '生图和电脑操作仅在代理模式可用' })
+  }
   if (webSearch && turn.state.webSearch === false) return reply(res,403,{error:'本会话已关闭联网搜索'})
-  if (!webSearch && match[2] !== 'tool' && (!protocol || protocol !== turn.state.model.api)) return reply(res,404,{error:'无效的模型协议'})
+  if (!webSearch && !imageGeneration && !computerUse && match[2] !== 'tool' && (!protocol || protocol !== turn.state.model.api)) return reply(res,404,{error:'无效的模型协议'})
   const cancellation = new AbortController()
   const cancel = () => cancellation.abort()
   res.on('close', cancel)
@@ -125,6 +172,11 @@ const bridge = createServer(async (req, res) => {
       if ((!turn.request.project && body.tool !== 'ask_user') || !body.args || typeof body.tool !== 'string') return reply(res, 403, { error: '请先选择项目' })
       if (body.tool.startsWith('credentials.')) return reply(res,403,{error:'无效的项目工具'})
       const value = await requestDevice({...body.args, chat:match[1], project:turn.request.project, tool:body.tool, mode:turn.state.mode, permission:turn.state.permission}, signal)
+      return reply(res, 200, { value })
+    }
+    if (computerUse) {
+      const value = await capabilities.executeTool(match[1], body, signal)
+      changed()
       return reply(res, 200, { value })
     }
     const mark = (phase, at = Date.now()) => {
@@ -139,8 +191,17 @@ const bridge = createServer(async (req, res) => {
         turn.request.grantCheckedAt=Date.now()
       } catch (error) {
         if (turn.state.mode==='goal') settings.settle(turn.request.chat,'paused',error.message)
-        return reply(res,403,{error:webSearch ? error.message : {message:error.message}})
+        return reply(res,403,{error:webSearch || imageGeneration ? error.message : {message:error.message}})
       }
+    }
+    if (imageGeneration) {
+      const value = await generateImages({
+        api, webOrigin, piHome, chat: match[1], project: turn.request.project ? turn.request.workdir : '',
+        key: turn.request.key, signal, model: capabilities.imageModel(),
+        onAuthFailure: status => invalidateCredentials(turn.request, status),
+      }, body)
+      if (!res.destroyed) reply(res, 200, { value })
+      return
     }
     if (webSearch) {
       const value = await executeNativeWebSearch({ api, query: body?.query, key: turn.request.key, model: turn.state.model, signal })
@@ -153,6 +214,7 @@ const bridge = createServer(async (req, res) => {
     const requestedAt = Date.now()
     mark('modelRequested', requestedAt)
     const upstream = bridgeRequest(match[2], query, req.headers, body, turn.request, turn.state)
+    if (protocol === 'openai-responses') restrictResponsesDeviceTools(upstream.body, turn)
     const response = await fetch(`${api}/${upstream.path}`, {
       method: 'POST', redirect: 'error', signal,
       headers: upstream.headers, body: JSON.stringify(upstream.body),
@@ -182,7 +244,7 @@ const bridge = createServer(async (req, res) => {
     }
   } catch (error) {
     if (error instanceof WebSearchError) invalidateCredentials(turn.request, error.status)
-    if (!signal.aborted && !res.headersSent) reply(res, error instanceof WebSearchError ? error.status : 502, { error: error.message })
+    if (!signal.aborted && !res.headersSent) reply(res, error instanceof WebSearchError ? error.status : 502, { error: error.message, errorCode: error.errorCode })
     else if (!res.writableEnded) res.destroy()
   } finally {
     res.removeListener('close', cancel)
@@ -191,12 +253,23 @@ const bridge = createServer(async (req, res) => {
 await new Promise((resolve, reject) => bridge.once('error', reject).listen(0, '127.0.0.1', resolve))
 const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`
 await installPaseoReplyHistory()
+startup('daemon.create')
+const disabledSpeechProvider = { provider: 'local', explicit: true, enabled: false }
 const daemon = await createPaseoDaemon({
   listen: '127.0.0.1:0', paseoHome: home, agentStoragePath: join(home, 'agents'),
   staticDir: join(home, 'static'), corsAllowedOrigins: [],
   auth: { password: hashDaemonPassword(credential) }, agentClients: {}, relayEnabled: false,
   tools: { enabled: false }, mcpEnabled: false, pluginsEnabled: false,
   usageEnabled: false, browserToolsEnabled: false, mcpDebug: false,
+  speech: {
+    localModelsDir: join(home, 'models', 'local-speech'),
+    providers: {
+      dictationStt: disabledSpeechProvider,
+      voiceTurnDetection: disabledSpeechProvider,
+      voiceStt: disabledSpeechProvider,
+      voiceTts: disabledSpeechProvider,
+    },
+  },
   providerOverrides: {
     claude: { enabled: false },
     codex: { enabled: false },
@@ -208,8 +281,15 @@ const daemon = await createPaseoDaemon({
       env: { IAGENT_PASEO_BRIDGE: bridgeOrigin, IAGENT_PASEO_CREDENTIAL: credential, IAGENT_PASEO_PI_HOME: piHome },
     },
   },
-}, createRootLogger({ level: 'fatal', format: 'json' }, { paseoHome: home, file: false }))
+}, createRootLogger({ level: 'fatal', format: 'json' }, { paseoHome: home, file: false }), {
+  // The workbench terminal is handled by the Go agent.
+  lazyTerminalWorker: true,
+  // pluginsEnabled gates configured plugins. The built-in loader runs independently.
+  builtinPlugins: { ids: new Set(), async load() {} },
+})
+startup('daemon.start')
 await daemon.start()
+startup('driver.connect')
 const target = daemon.getListenTarget()
 const driver = new DaemonClient({ clientId: randomUUID(), clientType: 'cli', url: `ws://127.0.0.1:${target.port}/ws`, password: credential })
 const client = createPaseoApi(driver)
@@ -222,13 +302,16 @@ const sessions = createSessionManagement({
     extensions.forget(chat)
     sessionTools.forget(chat)
     uploads.forget(chat)
+    rmSync(join(piHome, 'generated', chat), { recursive: true, force: true })
     observedRuns.delete(chat)
     notifyActivity(chat, 'idle')
     rmSync(settings.file(chat), { force: true })
+    settings.forget(chat)
   },
 })
 const sessionTools = createSessionTools({piHome,daemon,driver,settings,sessions,running,changed,timelineMessage})
 const reloading = new Set()
+startup('sessions.recover')
 await sessions.recover()
 // Populate the first activity snapshot while reading the existing session
 // directory. No additional settings scan or history reads on daemon startup.
@@ -326,6 +409,7 @@ async function history(chat, before) {
 async function send(q) {
   if (!uuid.test(q.turn) || typeof q.text !== 'string' || !q.text.trim() || Buffer.byteLength(q.text) > 131072) throw new Error('消息无效')
   await sessions.writable(q.chat)
+  const deviceTools = await capabilities.toolConfig()
   let handle = client.agents.ref(q.chat)
   const existing = await handle.refresh()
   if (existing && (handle.metadata?.['iagent.project'] || '') !== (q.project || '')) throw new Error('此对话已关联其他项目')
@@ -342,8 +426,8 @@ async function send(q) {
   const info = describeModel(q.modelInfo || {id:q.model, api:'openai-responses', group_id:q.group, context_length:q.context, max_output_tokens:q.maxOutput})
   settings.choose(q.chat, info)
   const state = q.compact ? {...settings.get(q.chat), mode:'agent'} : q.approvePlan ? settings.approvePlan(q.chat) : settings.begin(q.chat, q.resumeGoal)
-  const fingerprint = configFingerprint(info, state, q.extensionsRevision)
-  const turn = { request: q, state, source: modelSource(info), abort: new AbortController() }
+  const fingerprint = configFingerprint(info, state, q.extensionsRevision, deviceTools)
+  const turn = { request: q, state, deviceTools, source: modelSource(info), abort: new AbortController() }
   recordActivity(q.chat, 'running')
   running.set(q.chat, turn)
   changed()
@@ -430,6 +514,23 @@ async function send(q) {
   return turn.accepted
 }
 
+async function stopTurn(chat, op) {
+  const turn = running.get(chat)
+  if (op !== 'stop' && settings.get(chat).mode !== 'goal') throw new Error('当前会话未处于目标模式')
+  const value = settings.settle(chat, op === 'goal.stop' ? 'stopped' : 'paused', op === 'goal.stop' ? '用户已停止' : '用户已暂停')
+  if (turn && !turn.stopping) {
+    turn.stopping = true
+    try {
+      await turn.accepted.catch(() => {})
+      if (running.get(chat) === turn) await driver.cancelAgent(chat)
+    } finally {
+      turn.abort.abort()
+    }
+  }
+  changed()
+  return value
+}
+
 const input = createInterface({ input: process.stdin })
 input.on('line', async line => {
   let q
@@ -442,10 +543,17 @@ input.on('line', async line => {
       return
     }
     let value
-    if (q.op.startsWith('session.')) value = await sessionTools.handle(q)
+    if (q.op === 'capabilities.get') value = await capabilities.getCapabilities()
+    else if (q.op === 'capabilities.set') value = await capabilities.setCapabilities(q.capabilities)
+    else if (q.op === 'computer.permission') value = await capabilities.requestPermission()
+    else if (q.op === 'computer.stop') {
+      if (q.chat && (typeof q.chat !== 'string' || !uuid.test(q.chat))) throw new Error('会话标识无效')
+      value = await capabilities.stop(q.chat)
+    } else if (q.op.startsWith('session.')) value = await sessionTools.handle(q)
     else if (q.op.startsWith('sessions.')) {
       if (reloading.has(q.chat)) throw new Error('正在重新载入会话')
       value = await sessions.handle(q)
+      if (q.op === 'sessions.delete' || q.op === 'sessions.archive') await capabilities.release(q.chat)
       if (q.op === 'sessions.archive') {
         observedRuns.delete(q.chat)
         notifyActivity(q.chat, 'idle')
@@ -466,7 +574,8 @@ input.on('line', async line => {
     else if (q.op === 'list') value = await list()
     else {
       if (!uuid.test(q.chat)) throw new Error('会话标识无效')
-      if (q.op === 'chat.attachment') value = uploads.get(q.chat, q.turn, q.index)
+      if (q.op === 'chat.generatedImage') value = await readGeneratedImage(piHome, q.chat, q.path)
+      else if (q.op === 'chat.attachment') value = uploads.get(q.chat, q.turn, q.index)
       else if (q.op === 'run.get') value=settings.get(q.chat)
       else if (q.op === 'run.set' || q.op === 'model.choose') {
         sessions.ensureOpen(q.chat)
@@ -475,21 +584,8 @@ input.on('line', async line => {
         changed()
       } else if (q.op === 'history') value = await history(q.chat, q.before)
       else if (q.op === 'send') value = await send(q)
-      else if (['stop','goal.pause','goal.stop'].includes(q.op)) {
-        const turn = running.get(q.chat)
-        if (q.op !== 'stop' && settings.get(q.chat).mode !== 'goal') throw new Error('当前会话未处于目标模式')
-        value=settings.settle(q.chat,q.op==='goal.stop'?'stopped':'paused',q.op==='goal.stop'?'用户已停止':'用户已暂停')
-        if (turn && !turn.stopping) {
-          turn.stopping = true
-          try {
-            await turn.accepted.catch(() => {})
-            if (running.get(q.chat) === turn) await driver.cancelAgent(q.chat)
-          } finally {
-            turn.abort.abort()
-          }
-        }
-        changed()
-      } else throw new Error('未知的本机运行时操作')
+      else if (['stop','goal.pause','goal.stop'].includes(q.op)) value = await stopTurn(q.chat, q.op)
+      else throw new Error('未知的本机运行时操作')
     }
     write({ id: q.id, value })
   } catch (error) {
@@ -498,6 +594,7 @@ input.on('line', async line => {
 })
 input.once('close', async () => {
   for (const turn of running.values()) turn.abort.abort()
+  await capabilities.close()
   await client.dispose().catch(() => {})
   await driver.close().catch(() => {})
   await daemon.stop().catch(() => {})

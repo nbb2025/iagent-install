@@ -32,7 +32,7 @@ send({ event: 'ready' });
 	if changed == nil {
 		changed = func() {}
 	}
-	p, err := startPi(t.Context(), entry, dir, "", changed, nil, nil, nil, nil)
+	p, err := startPi(t.Context(), entry, dir, "", "", "", changed, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +58,32 @@ func awaitPiTest[T any](t *testing.T, ctx context.Context, result <-chan T, oper
 		t.Fatalf("%s did not finish: %v", operation, ctx.Err())
 		var zero T
 		return zero
+	}
+}
+
+func TestPiStartupTimeoutReportsLastPhase(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("requires Node.js")
+	}
+	t.Setenv(installNodeEnvKey, node)
+	timeout := piReadyTimeout
+	piReadyTimeout = 2 * time.Second
+	t.Cleanup(func() { piReadyTimeout = timeout })
+
+	dir := t.TempDir()
+	entry := filepath.Join(dir, "daemon.mjs")
+	if err := os.WriteFile(entry, []byte(`
+for (const phase of ['imports', 'daemon.start']) {
+  console.log(JSON.stringify({event: 'startup', value: phase}));
+}
+process.stdin.resume();
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = startPi(t.Context(), entry, dir, "", "", "", nil, nil, nil, nil, nil)
+	if err == nil || err.Error() != "iAgent 启动超时（阶段：daemon.start）" {
+		t.Fatalf("startup error = %v, want timeout at daemon.start", err)
 	}
 }
 
@@ -119,7 +145,7 @@ func TestPiBridgeReapsDaemonOnOversizedOutput(t *testing.T) {
 import { createInterface } from 'node:readline';
 createInterface({ input: process.stdin }).on('line', line => {
   if (JSON.parse(line).op === 'oversize') {
-    process.stdout.write(Buffer.alloc((16 << 20) + 1, 'x'));
+    process.stdout.write(Buffer.alloc((32 << 20) + 1, 'x'));
   } else {
     send({ event: 'changed' });
   }

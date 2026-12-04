@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -156,4 +157,25 @@ func TestInstallCommitKeepsPIDWhenCurrentCannotBeRead(t *testing.T) {
 		t.Fatalf("failed commit changed the running PID: %q, %v", pid, err)
 	}
 	assertInstallDirectoryEntries(t, i.root, "agent.pid", filepath.Base(i.currentPath()))
+}
+
+func TestWindowsUpdateScriptRunsCleanupBeforeExtraction(t *testing.T) {
+	h := &hub{installSite: "http://127.0.0.1:17880"}
+	script := h.updateScriptWindows()
+	last := -1
+	for _, statement := range []string{
+		"FetchAsset $binary $installer $agentHash; Verify $installer $agentHash",
+		"& $installer setup -install-root $base -prune",
+		"StageRuntime 'code' $codeHash",
+		"StageRuntime 'deps' $depsHash",
+		"FetchAsset 'pi-runtime.tar.gz' $tgz $runtimeHash; Verify $tgz $runtimeHash",
+		"& tar.exe -xzf $tgz -C $stage",
+		"Invoke-CheckedNative { $BindKey | & $installer @opts }",
+	} {
+		index := strings.Index(script, statement)
+		if index <= last {
+			t.Fatalf("generated update script is missing or misorders %q", statement)
+		}
+		last = index
+	}
 }

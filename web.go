@@ -30,6 +30,12 @@ var uninstaller string
 //go:embed install/uninstall.ps1
 var uninstallerWindows string
 
+//go:embed install/relay-install.sh
+var relayInstaller string
+
+//go:embed install/relay-uninstall.sh
+var relayUninstaller string
+
 type deviceInfo struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -108,17 +114,24 @@ func (h *hub) handler() http.Handler {
 	mux.HandleFunc("POST /api/device-keys", h.issueKey)
 	mux.HandleFunc("POST /api/device-keys/status", h.enrollmentStatus)
 	mux.HandleFunc("POST /api/device-keys/redeem", h.redeemKey)
-	for path, script := range map[string]string{
-		"/install.sh": installer, "/install.ps1": installerWindows,
-		"/update.sh": h.updateScript(), "/update.ps1": h.updateScriptWindows(),
-		"/uninstall.sh": uninstaller, "/uninstall.ps1": uninstallerWindows,
-	} {
+	serveScript := func(path, script string) {
 		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			io.WriteString(w, script)
 		})
 	}
+	for file, script := range map[string]string{
+		"install.sh": installer, "install.ps1": installerWindows,
+		"uninstall.sh": uninstaller, "uninstall.ps1": uninstallerWindows,
+	} {
+		serveScript("/"+file, script)
+		serveScript("/install/"+file, script)
+	}
+	serveScript("/update.sh", h.updateScript())
+	serveScript("/update.ps1", h.updateScriptWindows())
+	serveScript("/install/relay-install.sh", relayInstaller)
+	serveScript("/install/relay-uninstall.sh", relayUninstaller)
 	mux.HandleFunc("GET /install/{file}", func(w http.ResponseWriter, r *http.Request) {
 		file := r.PathValue("file")
 		switch file {
@@ -129,7 +142,11 @@ func (h *hub) handler() http.Handler {
 			}
 			w.Header().Set("Content-Type", "application/x-pem-file")
 			w.Write(h.publicCert)
-		case runtimeArchive, runtimeCodeArchive, runtimeDepsArchive, "sha256.txt", "agent-darwin-arm64", "agent-darwin-amd64", "agent-linux-arm64", "agent-linux-amd64", "agent-windows-amd64.exe", "agent-windows-arm64.exe":
+		case "release.json":
+			w.Header().Set("Cache-Control", "no-store")
+			http.ServeFile(w, r, filepath.Join(h.downloads, file))
+		case runtimeArchive, runtimeCodeArchive, runtimeDepsArchive, "sha256.txt", "agent-darwin-arm64", "agent-darwin-amd64", "agent-linux-arm64", "agent-linux-amd64", "agent-windows-amd64.exe", "agent-windows-arm64.exe",
+			"computer-darwin-amd64", "computer-darwin-arm64", "computer-windows-amd64.exe", "computer-windows-arm64.exe":
 			http.ServeFile(w, r, filepath.Join(h.downloads, file))
 		default:
 			http.NotFound(w, r)

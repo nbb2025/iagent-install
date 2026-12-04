@@ -228,7 +228,11 @@ func runAgent(ctx context.Context, cancel context.CancelFunc, fail chan error, d
 	if err != nil {
 		return err
 	}
-	a.pi, err = startPi(ctx, entry, s.dir, api.base, a.changed, a.setSessionRun, a.delta, a.timing, a.tool)
+	computer := ""
+	if a.engine == "paseo" {
+		computer = computerBinaryPath(executable, entry, os.Getenv(installNodeEnvKey) == "")
+	}
+	a.pi, err = startPi(ctx, entry, s.dir, api.base, a.web, computer, a.changed, a.setSessionRun, a.delta, a.timing, a.tool)
 	if err != nil {
 		cancel()
 		return err

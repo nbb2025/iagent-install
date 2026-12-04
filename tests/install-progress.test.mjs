@@ -127,10 +127,10 @@ esac
       }
       await writeFile(join(home, 'manifest'), `${checksum}  agent-${os}-${arch}\n${checksum}  pi-runtime.tar.gz\n`)
       await writeFile(join(bin, 'curl'), `#!/bin/sh
+if [ "$1" = -fsI ]; then exit 1; fi
 while [ "$1" != -o ]; do
   case "$1" in
     */sha256.txt) source="$HOME/manifest" ;;
-    */SHASUMS256.txt) exit 1 ;;
     */${nodeDist}.tar.gz) source="$HOME/node.tgz" ;;
   esac
   shift
@@ -213,7 +213,7 @@ test('Unix installer uses CNB mirror without falling back to workbench on mismat
     }
   }).listen(0, '127.0.0.1')
   const siteServer = createServer((req, res) => {
-    if (req.url === '/install/sha256.txt') {
+    if (req.url === '/site-api/coding/sha256.txt') {
       res.end(`${goodHash}  ${binary}\n${checksum}  pi-runtime.tar.gz\n`)
     } else if (req.url === '/install/' + binary) {
       siteHits++
@@ -232,19 +232,27 @@ test('Unix installer uses CNB mirror without falling back to workbench on mismat
   })
   const cnbBase = 'http://127.0.0.1:' + cnbServer.address().port
   const site = 'http://127.0.0.1:' + siteServer.address().port
-  const loopbackEnv = { ...process.env, HOME: home, XDG_DATA_HOME: home, IAGENT_UPDATE: '1', IAGENT_CNB_BASE: cnbBase }
-  const loopbackResult = await run('sh', [installer('install.sh'), site], loopbackEnv)
-  assert.ok(loopbackResult.error, loopbackResult.output)
+  const controlEnv = {
+    ...process.env, HOME: home, XDG_DATA_HOME: home, IAGENT_UPDATE: '1', IAGENT_CODING_CONTROL: '1',
+    IAGENT_CNB_BASE: '', IAGENT_INSTALL_SOURCE: ''
+  }
+  const siteResult = await run('sh', [installer('install.sh'), site], controlEnv)
+  assert.ok(siteResult.error, siteResult.output)
   assert.equal(cnbHits, 0)
   assert.equal(siteHits, 1)
 
-  const cnbEnv = { ...loopbackEnv, IAGENT_INSTALL_SOURCE: 'cnb' }
+  const cnbEnv = { ...controlEnv, IAGENT_CNB_BASE: cnbBase }
   const cnbResult = await run('sh', [installer('install.sh'), site], cnbEnv)
   assert.ok(cnbResult.error, cnbResult.output)
   assert.equal(cnbHits, 1)
   assert.equal(siteHits, 1)
   assert.match(cnbResult.output, /安装包校验失败/)
   assert.doesNotMatch(cnbResult.output, /回退下载/)
+
+  const forcedSite = await run('sh', [installer('install.sh'), site], { ...cnbEnv, IAGENT_INSTALL_SOURCE: 'site' })
+  assert.ok(forcedSite.error, forcedSite.output)
+  assert.equal(cnbHits, 1)
+  assert.equal(siteHits, 2)
 })
 
 test('Unix installer lets the user choose to stop an existing conflicting Agent', { skip: windows }, async t => {

@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { isDeepStrictEqual } from 'node:util'
 import { parseFrontmatter } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
+import { builtinSkills } from './builtin-skills.mjs'
 import { handleDeviceImports } from './device-imports.mjs'
 import { mcpAuthorization } from './mcp-auth.mjs'
 import { discoverMcp, withMcp } from './device-mcp.mjs'
@@ -51,9 +52,9 @@ function mcpConfig(input, prev = {}) {
   return { transport, url: url.href, headers: pairs(input.headers, sameOrigin ? prev.headers : null, 'headers') }
 }
 function summary(entry) {
-  const { id, version, kind, name, project, enabled, description, transport, tools, testedAt, command, url } = entry
+  const { id, version, kind, name, project, enabled, description, transport, tools, testedAt, command, url, builtin } = entry
   return { id, version, kind, name, project, enabled, description, transport, testedAt,
-    endpoint: url || command, secretFields: Object.keys(entry.env || entry.headers || {}), hasArgs: Boolean(entry.args?.length),
+    ...(builtin ? {builtin} : {}), endpoint: url || command, secretFields: Object.keys(entry.env || entry.headers || {}), hasArgs: Boolean(entry.args?.length),
     tools: tools?.map(tool => tool.name) || [] }
 }
 function filesForSkill(input) {
@@ -80,11 +81,21 @@ export function createDeviceExtensions(piHome) {
   const oauth = mcpAuthorization(join(directory,'oauth'))
   const config = join(directory, 'entries.json')
   const entries = () => read(config, [])
-  const source = (item, file) => join(directory, 'skills', item.id, item.bundle, item.name, file)
+  const builtinConfig = join(directory, 'builtin-state.json')
+  const builtins = () => {
+    const state = read(builtinConfig, {})
+    return builtinSkills.map(skill => ({
+      ...skill, enabled: state[skill.name]?.enabled ?? true,
+      version: digest(skill.contentVersion + '/' + (state[skill.name]?.version || '')),
+    }))
+  }
+  const source = (item, file) => item.builtin
+    ? join(directory, 'builtin-skills', item.contentVersion, item.name, file)
+    : join(directory, 'skills', item.id, item.bundle, item.name, file)
   const loadedFile = chat => join(directory, 'loaded', chat + '.json')
   function effective(project) {
     const visible = new Map()
-    const rows = entries()
+    const rows = [...builtins(), ...entries()]
     for (const scope of new Set(['', project || ''])) for (const item of rows) {
       if (item.project === scope) visible.set(item.kind + '/' + item.name, item)
     }
@@ -116,10 +127,23 @@ export function createDeviceExtensions(piHome) {
         save: entry => handle({op:'extensions.save', project:scope, entry})
       })
     }
-    if (q.op === 'extensions.list') return rows.filter(row => row.project === scope).map(row => ({...summary(row), ...(row.transport === 'http' ? {oauth:oauth.connected(row)} : {})}))
+    if (q.op === 'extensions.list') return [...rows, ...(scope ? [] : builtins())].filter(row => row.project === scope).map(row => ({...summary(row), ...(row.transport === 'http' ? {oauth:oauth.connected(row)} : {})}))
     if (q.op === 'extensions.loaded') {
       const observed = uuid.test(q.chat) ? read(loadedFile(q.chat), null) : null
       return { current: revision(scope), observed: observed?.project === scope ? observed : null }
+    }
+    const builtin = !scope && builtins().find(skill => skill.id === input.id)
+    if (builtin) {
+      if (q.op === 'extensions.get') return { body: builtin.body, files: {} }
+      if (q.op === 'extensions.delete') throw new Error('内置 Skill 不能删除，可在能力与工具中停用')
+      if (q.op === 'extensions.toggle' && typeof input.enabled === 'boolean') {
+        find([builtin], input, '')
+        const state = read(builtinConfig, {})
+        state[builtin.name] = { enabled: input.enabled, version: randomUUID() }
+        write(builtinConfig, state)
+        return summary(builtins().find(skill => skill.id === input.id))
+      }
+      throw new Error('内置 Skill 仅支持查看和启停')
     }
     if (q.op === 'extensions.save') {
       const index = input.id ? find(rows, input, scope) : -1
@@ -191,6 +215,15 @@ export function createDeviceExtensions(piHome) {
     const rows = effective(project)
     const rev = signature(rows)
     const skills = rows.filter(r => r.kind === 'skill')
+    for (const skill of skills.filter(item => item.builtin)) {
+      const file = source(skill, 'SKILL.md')
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+      if (!existsSync(file) || readFileSync(file, 'utf8') !== skill.body) {
+        const temp = file + '.' + randomUUID() + '.tmp'
+        writeFileSync(temp, skill.body, { mode: 0o600 })
+        renameSync(temp, file)
+      }
+    }
     function current(item) {
       if (!effective(project).some(row => row.id === item.id && row.version === item.version)) throw new Error('该配置已变更，请重新载入会话')
     }

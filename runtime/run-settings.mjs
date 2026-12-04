@@ -15,33 +15,43 @@ const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 export class RunSettings {
   constructor(directory) {
     this.directory = directory
-    this.seen = new Set()
+    // The Paseo runtime owns this directory for the lifetime of the device lock.
+    this.cache = new Map()
     mkdirSync(directory, { recursive: true, mode: 0o700 })
   }
   file(chat) {
     if (!uuid.test(chat)) throw new Error('会话标识无效')
     return join(this.directory, chat + '.json')
   }
-  get(chat) {
-    let state
-    try { state = JSON.parse(readFileSync(this.file(chat), 'utf8')) }
-    catch (error) { if (error.code === 'ENOENT') return initial(); throw error }
-    state.plan ??= { status:'draft' }
+  normalize(state) {
+    state.plan ??= { status: 'draft' }
     if (typeof state.webSearch !== 'boolean') state.webSearch = true
-    if (!this.seen.has(chat) && state.goal.status === 'running') {
-      state.goal = { ...state.goal, status: 'paused', reason: '设备服务已重启' }
-      this.save(chat, state)
-    }
-    this.seen.add(chat)
     return state
+  }
+  get(chat) {
+    const cached = this.cache.get(chat)
+    if (cached) return structuredClone(cached)
+    let state
+    try { state = this.normalize(JSON.parse(readFileSync(this.file(chat), 'utf8'))) }
+    catch (error) { if (error.code !== 'ENOENT') throw error; state = initial() }
+    if (state.goal.status === 'running') {
+      state.goal = { ...state.goal, status: 'paused', reason: '设备服务已重启' }
+      return this.save(chat, state)
+    }
+    this.cache.set(chat, state)
+    return structuredClone(state)
   }
   save(chat, state) {
     const file = this.file(chat)
     const temp = file + '.' + randomUUID() + '.tmp'
-    writeFileSync(temp, JSON.stringify(state), { mode: 0o600 })
+    const data = JSON.stringify(state)
+    writeFileSync(temp, data, { mode: 0o600 })
     renameSync(temp, file)
-    this.seen.add(chat)
+    this.cache.set(chat, this.normalize(JSON.parse(data)))
     return state
+  }
+  forget(chat) {
+    this.cache.delete(chat)
   }
   configure(chat, patch) {
     const state = this.get(chat)
@@ -145,10 +155,10 @@ export class RunSettings {
   }
 }
 
-export function configFingerprint(model, state, extensionsRevision) {
+export function configFingerprint(model, state, extensionsRevision, deviceTools) {
   const { fetched_at: _, ...pricing } = model?.default_pricing ?? {}
   const runtimeModel = model ? { ...model, default_pricing: Object.keys(pricing).length ? pricing : undefined } : model
-  return createHash('sha256').update(JSON.stringify([runtimeModel, state.mode, state.permission, state.thinking, state.goal.criteria, state.webSearch !== false, extensionsRevision])).digest('hex')
+  return createHash('sha256').update(JSON.stringify([runtimeModel, state.mode, state.permission, state.thinking, state.goal.criteria, state.webSearch !== false, extensionsRevision, deviceTools])).digest('hex')
 }
 
 export function policyPrompt(state) {

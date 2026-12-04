@@ -32,6 +32,7 @@ type installRelease struct {
 }
 
 const installNodeEnvKey = "IAGENT_RUNTIME_NODE"
+const agentLaunchTimeout = 75 * time.Second
 
 func installNodeEnv(base []string, nodeDir string, windows bool) []string {
 	env := make([]string, 0, len(base)+1)
@@ -575,13 +576,19 @@ func (i installation) launch(ctx context.Context, release installRelease, bindin
 	}
 	child := &startedAgent{cmd: cmd, done: make(chan struct{}), pid: cmd.Process.Pid}
 	go func() { _ = cmd.Wait(); close(child.done) }()
-	ready, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ready, cancel := context.WithTimeout(ctx, agentLaunchTimeout)
 	defer cancel()
+	startedAt := time.Now()
+	nextProgress := startedAt.Add(8 * time.Second)
 	startErr := waitFor(ready, func() (bool, error) {
 		select {
 		case <-child.done:
 			return false, fmt.Errorf("Agent 启动后退出，请查看 %s", logPath)
 		default:
+		}
+		if now := time.Now(); !now.Before(nextProgress) && ready.Err() == nil {
+			installStatus("iAgent 正在启动，已等待 %d 秒", "iAgent is still starting (%d seconds elapsed)", int(now.Sub(startedAt)/time.Second))
+			nextProgress = now.Add(10 * time.Second)
 		}
 		if legacy {
 			online, ok := legacyPresence(ready, binding)

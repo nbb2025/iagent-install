@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -82,6 +82,28 @@ func (p *upgradeProgressTracker) Write(data []byte) (int, error) {
 		p.report()
 	}
 	return len(data), nil
+}
+
+type upgradeCapability struct {
+	mu        sync.Mutex
+	available bool
+	until     time.Time
+}
+
+func (a *agent) canSelfUpgrade() bool {
+	if a.control == nil || a.store == nil {
+		return false
+	}
+	cache := &a.upgradeCapability
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if !time.Now().Before(cache.until) {
+		_, _, err := resolveCurrentInstallation(a.control.status, a.store.dir)
+		cache.available = err == nil
+		// The installer may update its pointers after starting this process.
+		cache.until = time.Now().Add(5 * time.Second)
+	}
+	return cache.available
 }
 
 func resolveCurrentInstallation(status instanceStatus, data string) (installation, installRelease, error) {
@@ -197,12 +219,15 @@ func (a *agent) prepareUpgrade(ctx context.Context, notify func(upgradeProgress)
 	}
 	version := target
 	if platform.OS != "windows" {
-		version = hashes[platform.binaryFilename()] + "-" + runtimeReleaseDigest(hashes)
+		version = hashes[platform.binaryFilename()] + "-" + platform.runtimeDigest(hashes)
 	}
 	next := installRelease{Path: filepath.Join(i.root, "releases", version), Node: running.Node}
 	progress.value.TotalSteps = 7
 	if hasSplitRuntime(hashes) {
 		progress.value.TotalSteps += 2
+	}
+	if name := platform.computerBinaryFilename(); name != "" && hashes[name] != "" {
+		progress.value.TotalSteps++
 	}
 	handoff, err := a.stageUpgrade(ctx, i, running, next, binding.settings.Certificate, platform.binaryFilename(), hashes, &progress)
 	if err != nil {
@@ -213,21 +238,22 @@ func (a *agent) prepareUpgrade(ctx context.Context, notify func(upgradeProgress)
 }
 
 func shouldUseCNBInstall(web, cert string) bool {
-	if cert != "" || cnbInstallDownloadBase == "" {
+	source := os.Getenv("IAGENT_INSTALL_SOURCE")
+	if cert != "" || source == "site" || upgradeCNBBase() == "" {
 		return false
+	}
+	if source == "cnb" || os.Getenv("IAGENT_CNB_BASE") != "" {
+		return true
 	}
 	u, err := url.Parse(web)
-	if err != nil {
-		return false
+	return err == nil && u.Scheme == "https" && u.User == nil && strings.EqualFold(u.Hostname(), "ai.iagent.dev")
+}
+
+func upgradeCNBBase() string {
+	if base := os.Getenv("IAGENT_CNB_BASE"); base != "" {
+		return strings.TrimRight(base, "/")
 	}
-	host := u.Hostname()
-	if host == "" || host == "localhost" {
-		return false
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		return false
-	}
-	return true
+	return cnbInstallDownloadBase
 }
 
 func cnbDownloadClient(base *http.Client) *http.Client {
@@ -328,8 +354,8 @@ func (a *agent) downloadVerifiedUpgradeFile(ctx context.Context, name, path, exp
 }
 
 func (a *agent) downloadVerifiedUpgradeFileWithCert(ctx context.Context, cert, name, path, expected string, mode os.FileMode, progress *upgradeProgressTracker) error {
-	if a.multiRelay || shouldUseCNBInstall(a.web, cert) {
-		return a.downloadVerifiedFileFromURL(ctx, cnbDownloadClient(a.webClient), cnbInstallDownloadBase+"/"+name, name, path, expected, mode, progress)
+	if shouldUseCNBInstall(a.web, cert) {
+		return a.downloadVerifiedFileFromURL(ctx, cnbDownloadClient(a.webClient), upgradeCNBBase()+"/"+name, name, path, expected, mode, progress)
 	}
 	return a.downloadVerifiedFileFromURL(ctx, a.webClient, a.web+"/install/"+name, name, path, expected, mode, progress)
 }
@@ -403,6 +429,20 @@ func (a *agent) stageUpgrade(ctx context.Context, i installation, running, next 
 		}
 		if err := os.Remove(archive); err != nil {
 			return nil, err
+		}
+	}
+	platform := deviceInstallation{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	if name := platform.computerBinaryFilename(); name != "" && hashes[name] != "" {
+		progress.advance("binary", name)
+		source, dest := running.computerExecutable(), build.computerExecutable()
+		if runtimeFileMatches(source, hashes[name]) && copyUpgradeExecutable(source, dest) == nil && runtimeFileMatches(dest, hashes[name]) {
+			progress.value.Reused = true
+			progress.report()
+		} else {
+			_ = os.Remove(dest)
+			if err := a.downloadVerifiedUpgradeFileWithCert(ctx, cert, name, dest, hashes[name], 0700, progress); err != nil {
+				return nil, err
+			}
 		}
 	}
 	progress.advance("verify", "")

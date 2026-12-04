@@ -10,9 +10,13 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { test } from 'node:test'
 
+const declaredTools = request => [...(request.tools || []),
+  ...(request.input || []).flatMap(item => item.tools || [])]
+
 test('Paseo uses per-chat Pi configuration and enforces a persistent goal request budget', {timeout: 120000}, async t => {
   const calls = []
-  const searches = [], invalidations = []
+  const searches = [], invalidations = [], generated = []
+  const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='
   let rejectSearch = false
   let answer = '需要继续核对'
   let gate
@@ -20,9 +24,19 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   let checks = 0
   const api = createServer(async (req,res) => {
     try {
+      if (req.url === '/site-api/image-config') {
+        res.writeHead(404).end()
+        return
+      }
       let body = ''
       for await (const part of req) body += part
       const request = JSON.parse(body)
+      if (req.url === '/v1/images/generations') {
+        generated.push({ request, authorization: req.headers.authorization })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ b64_json: pixel }] }))
+        return
+      }
       if (request.tools?.some(tool => tool.type === 'web_search')) {
         searches.push({ request, authorization: req.headers.authorization, path: req.url })
         if (rejectSearch) {
@@ -47,11 +61,14 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
       res.writeHead(200,{'Content-Type':'text/event-stream'})
       event('response.created',{response:{id:'resp_'+n,status:'in_progress',output:[]}})
       const userPrompt = request.input?.findLast(message => message.role === 'user')
-      if (JSON.stringify(userPrompt || '').includes('HOSTED_SEARCH_FIXTURE') &&
-          request.tools?.some(tool => tool.name === 'web_search') &&
+      const prompt = JSON.stringify(userPrompt || '')
+      const requestedTool = prompt.includes('HOSTED_SEARCH_FIXTURE') ? 'web_search'
+        : prompt.includes('GENERATED_IMAGE_FIXTURE') ? 'generate_images' : ''
+      if (requestedTool && declaredTools(request).some(tool => tool.name === requestedTool) &&
           !request.input.slice(request.input.indexOf(userPrompt) + 1).some(message => message.type === 'function_call_output')) {
-        const call = { type: 'function_call', id: 'fc_' + n, call_id: 'call_' + n, name: 'web_search', arguments: '', status: 'in_progress' }
-        const args = JSON.stringify({ query: '  hosted query  ' })
+        const call = { type: 'function_call', id: 'fc_' + n, call_id: 'call_' + n, name: requestedTool, arguments: '', status: 'in_progress' }
+        const args = JSON.stringify(requestedTool === 'web_search'
+          ? { query: '  hosted query  ' } : { items: [{ prompt: 'A sample image' }] })
         event('response.output_item.added', { output_index: 0, item: call })
         event('response.function_call_arguments.delta', { item_id: call.id, output_index: 0, delta: args })
         event('response.function_call_arguments.done', { item_id: call.id, output_index: 0, arguments: args })
@@ -140,6 +157,7 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   assert.equal(state.goal.status,'paused')
   assert.equal(state.goal.used,2)
   assert.equal(calls[0].model,model.id)
+  assert.ok(!declaredTools(calls[0]).some(tool => ['generate_images', 'computer_use'].includes(tool.name)))
   assert.equal(calls[0].reasoning.effort,'low')
   assert.match(JSON.stringify(calls[0]),/验证示例值/)
   assert.equal((await rpc('list'))[0].group,2)
@@ -163,6 +181,7 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   const final = await idle()
   assert.equal(calls.length,4,JSON.stringify(final.messages))
   assert.equal(calls[3].reasoning,undefined)
+  assert.ok(!declaredTools(calls[3]).some(tool => ['generate_images', 'computer_use'].includes(tool.name)))
   assert.match(JSON.stringify(calls[3]),/Read-only planning mode/)
   const plan = await rpc('run.get',{chat})
   assert.equal(plan.plan.status,'proposed')
@@ -255,7 +274,6 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   assert.ok((await rpc('session.overview',{chat})).compactions.length>0,JSON.stringify((await rpc('history',{chat})).messages.map(m=>[m.role,m.text.slice(0,130)])))
 
   const imageChat=randomUUID(), mediaTurn=randomUUID()
-  const pixel='iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='
   await send(false,{chat:imageChat,turn:mediaTurn,text:'请检查附件',modelInfo:{...model,input:['text','image']},attachments:[
     {type:'text',mime:'text/plain',name:'sample.ts#L4',data:'const attachmentProbe = 42'},
     {type:'image',mime:'image/png',name:'截图.png',data:pixel}]})
@@ -300,4 +318,29 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   await lookup()
   assert.equal(searches.length, 2)
   assert.ok(!calls.at(-1).tools?.some(tool => tool.name === 'web_search'))
+  assert.equal((await rpc('capabilities.get')).imageGeneration.defaultModel, 'gpt-image-1')
+  await rpc('capabilities.set', { capabilities: { imageGeneration: { model: 'fixture-picture-model' } } })
+  await send(false, { chat: imageChat, text: 'GENERATED_IMAGE_FIXTURE', user: 7,
+    sessionToken: 'test-session', grantCheckedAt: 1, key: 'stale-key' })
+  const generatedPage = await idle(imageChat)
+  assert.deepEqual(generated, [{ request: { model: 'fixture-picture-model', prompt: 'A sample image', n: 1 },
+    authorization: 'Bearer test-only' }], JSON.stringify({
+    requests: calls.slice(-6).map(call => ({ model: call.model, tools: declaredTools(call).map(tool => tool.name),
+      user: JSON.stringify(call.input?.findLast(m => m.role === 'user')?.content || '').slice(0, 140) })),
+    messages: generatedPage.messages.slice(-3),
+  }).slice(-5000) + errors)
+  const imageOutput = calls.at(-1).input.findLast(message => message.type === 'function_call_output').output
+  const preparedImage = JSON.parse(imageOutput).results[0]
+  assert.equal(preparedImage.status, 'succeeded')
+  assert.ok(generatedPage.messages.some(message => message.tool === 'generate_images' &&
+    message.text.includes(preparedImage.fileName)), JSON.stringify(generatedPage.messages.slice(-3)))
+  assert.ok(!imageOutput.includes(pixel))
+  assert.equal((await rpc('chat.generatedImage', { chat: imageChat, path: preparedImage.fileName })).data, pixel)
+  await assert.rejects(rpc('chat.generatedImage', { chat: imageChat, path: '../' + preparedImage.fileName }), /文件名无效/)
+  await rpc('run.set', { chat: imageChat, run: { mode: 'plan', expected: { mode: 'agent' } } })
+  await send(false, { chat: imageChat, text: 'GENERATED_IMAGE_FIXTURE' })
+  await idle(imageChat)
+  assert.equal(generated.length, 1)
+  assert.ok(!declaredTools(calls.at(-1)).some(tool => tool.name === 'generate_images'))
+
 })

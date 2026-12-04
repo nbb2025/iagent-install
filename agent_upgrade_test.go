@@ -401,6 +401,48 @@ func TestAgentUpgradeSingleFlightAcrossPeers(t *testing.T) {
 	assertUpgradeKeepsAgent(t, first, i, current)
 }
 
+func TestAgentUpgradeStagesVerifiedComputerCompanion(t *testing.T) {
+	name := testUpgradePlatform.computerBinaryFilename()
+	if name == "" {
+		t.Skip("companion is packaged on macOS and Windows")
+	}
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local-reuse=%t", reuse), func(t *testing.T) {
+			files := testUpgradeFiles(t, upgradeArchiveEntry{name: "runtime/pi.mjs", body: "verified runtime"})
+			contents := []byte("verified companion binary")
+			files[name] = contents
+			files["sha256.txt"] = fmt.Appendf(files["sha256.txt"], "%s  %s\n", digest(contents), name)
+			requested := make(chan bool, 1)
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if filepath.Base(r.URL.Path) == name {
+					requested <- true
+				}
+				testUpgradeDownloadHandler(files)(w, r)
+			}))
+			defer h.Close()
+			p, i, current := testUpgradePeer(t, h.URL, h.Client(), "")
+			if reuse {
+				writeUpgradeFixture(t, current.computerExecutable(), contents, 0700)
+			}
+			reply, err := p.a.prepareUpgrade(t.Context(), nil)
+			if err != nil || reply.handoff == nil {
+				t.Fatalf("upgrade did not stage: %+v %v", reply, err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(reply.handoff.stage) })
+			build := installRelease{Path: filepath.Join(reply.handoff.stage, "release")}
+			if !runtimeFileMatches(build.computerExecutable(), digest(contents)) || (len(requested) == 0) != reuse {
+				t.Fatal("companion was not verified and staged using the expected source")
+			}
+			hashes := parseReleaseManifest(files["sha256.txt"])
+			assetVersion := testUpgradePlatform.available(hashes)
+			baseVersion := releaseID(hashes[testUpgradePlatform.binaryFilename()], runtimeReleaseDigest(hashes))
+			if reply.Release != assetVersion || assetVersion == baseVersion || !strings.HasPrefix(build.computerExecutable(), i.root) {
+				t.Fatalf("incorrect companion release identity: %s", reply.Release)
+			}
+		})
+	}
+}
+
 func TestAgentUpgradeDownloadsOnlyChangedRuntimeParts(t *testing.T) {
 	for _, corrupt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("corrupt dependencies=%v", corrupt), func(t *testing.T) {
@@ -528,7 +570,9 @@ func TestUpgradeDownloadReportsIncrementalBytesWithoutContentLength(t *testing.T
 	}
 }
 
-func TestUpgradePrefersCNBAndFallsBackToWorkbenchOnMismatch(t *testing.T) {
+func TestProductionUpgradeUsesCNBAndRejectsChecksumMismatch(t *testing.T) {
+	t.Setenv("IAGENT_CNB_BASE", "")
+	t.Setenv("IAGENT_INSTALL_SOURCE", "")
 	cnbBody := []byte("stale-cnb-payload")
 	siteBody := []byte("verified-site-payload")
 	var cnbHits, siteHits int
@@ -552,12 +596,13 @@ func TestUpgradePrefersCNBAndFallsBackToWorkbenchOnMismatch(t *testing.T) {
 	t.Cleanup(func() { cnbInstallDownloadBase = prevBase })
 
 	a := agent{
-		web: strings.Replace(siteServer.URL, "127.0.0.1", "example.invalid", 1),
+		web: "https://ai.iagent.dev",
 		webClient: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Hostname() == "example.invalid" {
+				if req.URL.Hostname() == "ai.iagent.dev" {
 					cloned := req.Clone(req.Context())
+					cloned.URL.Scheme = "http"
 					cloned.URL.Host = strings.TrimPrefix(siteServer.URL, "http://")
 					return http.DefaultTransport.RoundTrip(cloned)
 				}
@@ -583,6 +628,53 @@ func TestUpgradePrefersCNBAndFallsBackToWorkbenchOnMismatch(t *testing.T) {
 	}
 	if cnbHits != 2 || siteHits != 0 {
 		t.Fatalf("expected no fallback to workbench: cnbHits=%d siteHits=%d", cnbHits, siteHits)
+	}
+}
+
+func TestUpgradeDownloadsFromConfiguredSource(t *testing.T) {
+	const binary = "agent-darwin-arm64"
+	const production = "https://ai.iagent.dev"
+	const custom = "https://workbench.example"
+	const mirror = "https://release.example"
+	for _, tt := range []struct {
+		name, site, source, base, cert string
+		wantCNB                        bool
+	}{
+		{name: "custom", site: custom},
+		{name: "localhost", site: "http://127.0.0.1:17880"},
+		{name: "lookalike", site: "https://ai.iagent.dev.example"},
+		{name: "userinfo", site: "https://ai.iagent.dev:443@workbench.example"},
+		{name: "HTTP", site: "http://ai.iagent.dev"},
+		{name: "production", site: production, wantCNB: true},
+		{name: "explicit CNB", site: custom, source: "cnb", wantCNB: true},
+		{name: "custom CNB base", site: custom, base: mirror + "/", wantCNB: true},
+		{name: "explicit site", site: production, source: "site", base: mirror},
+		{name: "pinned workbench", site: production, cert: "pinned"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("IAGENT_INSTALL_SOURCE", tt.source)
+			t.Setenv("IAGENT_CNB_BASE", tt.base)
+			want := tt.site + "/install/" + binary
+			if tt.wantCNB {
+				base := cnbInstallDownloadBase
+				if tt.base != "" {
+					base = mirror
+				}
+				want = base + "/" + binary
+			}
+			var got string
+			a := agent{web: tt.site, multiRelay: true, webClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					got = req.URL.String()
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(binary))}, nil
+				}),
+			}}
+			err := a.downloadVerifiedUpgradeFileWithCert(t.Context(), tt.cert, binary, filepath.Join(t.TempDir(), binary),
+				digest([]byte(binary)), 0600, &upgradeProgressTracker{})
+			if err != nil || got != want {
+				t.Fatalf("download from %q, want %q: %v", got, want, err)
+			}
+		})
 	}
 }
 
@@ -620,6 +712,24 @@ func TestInstallerRuntimePartReuseAndArchiveScope(t *testing.T) {
 	writeUpgradeFixture(t, wrong, archive, 0600)
 	if err := stageInstallerRuntime(t.Context(), i, stage, "deps", hash); err == nil || !strings.Contains(err.Error(), "无效路径") {
 		t.Fatalf("wrong split archive scope error = %v", err)
+	}
+}
+
+func TestStateUpgradeCapabilityRechecksInstallationAfterExpiry(t *testing.T) {
+	p, i, _ := testUpgradePeer(t, "http://localhost", http.DefaultClient, "")
+	a := p.a
+	if !a.canSelfUpgrade() {
+		t.Fatal("managed installation did not advertise upgrades")
+	}
+	if err := os.Remove(i.currentPath()); err != nil {
+		t.Fatal(err)
+	}
+	if !a.canSelfUpgrade() {
+		t.Fatal("state did not reuse the cached capability")
+	}
+	a.upgradeCapability.until = time.Now().Add(-time.Second)
+	if a.canSelfUpgrade() {
+		t.Fatal("state reused an expired capability after the installation changed")
 	}
 }
 

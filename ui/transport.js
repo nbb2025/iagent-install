@@ -192,7 +192,7 @@ class Lane {
     dc.onmessage = (e) => {
       if (this.dc !== dc) return
       const b = new Uint8Array(e.data)
-      if (b.length < 2 || b.length > 12289 || b[0] > 1 || (length += b.length - 1) > 16 * 1024 * 1024) {
+      if (b.length < 2 || b.length > 12289 || b[0] > 1 || (length += b.length - 1) > 32 * 1024 * 1024) {
         dc.close()
         return
       }

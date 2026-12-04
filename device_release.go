@@ -10,12 +10,18 @@ import (
 	"strings"
 )
 
+// agentVersion is set by the release build.
+var agentVersion = ""
+
+var versionPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$`)
+
 // Both installers name the running release after the verified binary and runtime.
 // Windows shortens each digest to 16 characters to keep installation paths short.
 type deviceInstallation struct {
 	OS      string `json:"os"`
 	Arch    string `json:"arch"`
 	Release string `json:"release,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 const (
@@ -54,7 +60,7 @@ func (r installRelease) id() string {
 }
 
 func runningInstallation() *deviceInstallation {
-	info := &deviceInstallation{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	info := &deviceInstallation{OS: runtime.GOOS, Arch: runtime.GOARCH, Version: agentVersion}
 	exe, err := os.Executable()
 	if err == nil {
 		dir := filepath.Dir(exe)
@@ -74,7 +80,8 @@ func (d *deviceInstallation) validReport() bool {
 		return true // A previous device version can still register.
 	}
 	binary, engine, _ := strings.Cut(d.Release, "-")
-	return d.supported() && (d.Release == "" || d.Release == releaseID(binary, engine))
+	return d.supported() && (d.Release == "" || d.Release == releaseID(binary, engine)) &&
+		(d.Version == "" || len(d.Version) <= 32 && versionPattern.MatchString(d.Version))
 }
 
 func releaseManifest(downloads string) map[string]string {
@@ -108,9 +115,38 @@ func (d *deviceInstallation) binaryFilename() string {
 	return filename
 }
 
+func (d *deviceInstallation) computerBinaryFilename() string {
+	switch d.OS {
+	case "darwin":
+		return "computer-darwin-" + d.Arch
+	case "windows":
+		return "computer-windows-" + d.Arch + ".exe"
+	default:
+		return ""
+	}
+}
+
+func (r installRelease) computerExecutable() string {
+	name := "iagent-computer"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(r.Path, name)
+}
+
+func (d *deviceInstallation) runtimeDigest(hashes map[string]string) string {
+	digest := runtimeReleaseDigest(hashes)
+	name := d.computerBinaryFilename()
+	if digest != "" && name != "" && hashes[name] != "" {
+		sum := sha256.Sum256([]byte(digest + " " + hashes[name]))
+		return hex.EncodeToString(sum[:])
+	}
+	return digest
+}
+
 func (d *deviceInstallation) available(hashes map[string]string) string {
 	if !d.supported() {
 		return ""
 	}
-	return releaseID(hashes[d.binaryFilename()], runtimeReleaseDigest(hashes))
+	return releaseID(hashes[d.binaryFilename()], d.runtimeDigest(hashes))
 }

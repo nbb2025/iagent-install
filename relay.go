@@ -176,7 +176,7 @@ func (n *relayNode) serveWire(w http.ResponseWriter, r *http.Request) {
 	case p.Kind == "agent" && !bridged:
 		err = n.registerAgent(ctx, s, p)
 	case p.Kind == "client" && bridged && p.Owner > 0 && p.Lease != "":
-		conn.SetReadLimit(wireLimit)
+		conn.SetReadLimit(largeWireLimit)
 		err = n.hub.clientForOwner(ctx, s, p, p.Owner, p.Lease)
 	default:
 		err = errors.New("无效的 Relay 连接")
@@ -265,7 +265,7 @@ func (n *relayNode) registerAgent(ctx context.Context, s *socket, p packet) erro
 	if err != nil || status != http.StatusOK || reply.Lease == "" {
 		return errors.New("Relay 未能验证设备绑定")
 	}
-	s.conn.SetReadLimit(wireLimit)
+	s.conn.SetReadLimit(largeWireLimit)
 	if err := s.send(packet{Kind: "ready"}); err != nil {
 		return err
 	}

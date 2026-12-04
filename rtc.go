@@ -52,7 +52,7 @@ func (l *rtcLink) send(ctx context.Context, data []byte) error {
 	if dc == nil {
 		return errors.New("直连未就绪")
 	}
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(wireWriteTimeout(len(data)))
 	for len(data) > 0 {
 		if dc.ReadyState() != webrtc.DataChannelStateOpen {
 			return errors.New("直连已断开")

@@ -17,7 +17,7 @@ import (
 )
 
 const officialOrigin = "https://ai.iagent.dev"
-const whoCacheTTL = 20 * time.Second
+const whoCacheTTL = 2 * time.Minute
 
 type whoCacheEntry struct {
 	user  identity
@@ -107,6 +107,9 @@ func (u *upstream) data(ctx context.Context, path, token string, body any, heade
 type identity struct {
 	ID    int64  `json:"id"`
 	Email string `json:"email"`
+
+	// Preserve the upstream validation time across reconnects.
+	checked time.Time
 }
 
 func (u *upstream) who(ctx context.Context, token string) (identity, error) {
@@ -149,7 +152,8 @@ func (u *upstream) who(ctx context.Context, token string) (identity, error) {
 						}
 					}
 				}
-				u.whoCache[key] = whoCacheEntry{user: fetched, until: time.Now().Add(whoCacheTTL)}
+				fetched.checked = time.Now()
+				u.whoCache[key] = whoCacheEntry{user: fetched, until: fetched.checked.Add(whoCacheTTL)}
 			} else {
 				delete(u.whoCache, key)
 			}
@@ -227,21 +231,17 @@ func (u *upstream) models(ctx context.Context, token string, withUserRates bool)
 		UserRate               *float64 `json:"user_rate_multiplier"`
 		MaxThinking            string   `json:"max_reasoning_effort"`
 	}
-	var groups []group
-	if err := u.data(ctx, "/api/v1/groups/available", token, nil, nil, &groups); err != nil {
-		return nil, err
-	}
-	permitted := map[int64]group{}
-	for _, g := range groups {
-		if g.Status == "active" && !g.ClaudeOnly && !videoOnlyPlatform(g.Platform) {
-			permitted[g.ID] = g
-		}
-	}
-	if len(permitted) == 0 {
-		return []model{}, nil
-	}
 	ctx, done := context.WithTimeout(ctx, 20*time.Second)
 	defer done()
+	type publicResult struct {
+		models []model
+		err    error
+	}
+	publicReady := make(chan publicResult, 1)
+	go func() {
+		models, err := u.publicModels(ctx)
+		publicReady <- publicResult{models, err}
+	}()
 	var ratesReady chan map[int64]*float64
 	if withUserRates {
 		ratesReady = make(chan map[int64]*float64, 1)
@@ -262,24 +262,29 @@ func (u *upstream) models(ctx context.Context, token string, withUserRates bool)
 			ratesReady <- rates
 		}()
 	}
-	r, err := u.request(ctx, "/site-api/models", "", nil, nil)
-	if err != nil {
+	var groups []group
+	if err := u.data(ctx, "/api/v1/groups/available", token, nil, nil, &groups); err != nil {
 		return nil, err
 	}
-	defer r.Body.Close()
-	if r.StatusCode != 200 {
-		return nil, fmt.Errorf("读取模型目录失败 (HTTP %d)", r.StatusCode)
+	permitted := map[int64]group{}
+	for _, g := range groups {
+		if g.Status == "active" && !g.ClaudeOnly && !videoOnlyPlatform(g.Platform) {
+			permitted[g.ID] = g
+		}
 	}
-	var catalogue struct{ Models []model }
-	if err = json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&catalogue); err != nil {
-		return nil, err
+	if len(permitted) == 0 {
+		return []model{}, nil
+	}
+	catalogue := <-publicReady
+	if catalogue.err != nil {
+		return nil, catalogue.err
 	}
 	var userRates map[int64]*float64
 	if ratesReady != nil {
 		userRates = <-ratesReady
 	}
 	result := []model{}
-	for _, m := range catalogue.Models {
+	for _, m := range catalogue.models {
 		group, yes := permitted[m.Group]
 		if yes && m.ID != "" && !videoOnlyPlatform(m.Platform) && !nonChat.MatchString(m.ID+" "+m.Name) {
 			m.GroupName = group.Name
@@ -314,6 +319,20 @@ func (u *upstream) models(ctx context.Context, token string, withUserRates bool)
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].GroupName < result[j].GroupName })
 	return result, nil
+}
+
+func (u *upstream) publicModels(ctx context.Context) ([]model, error) {
+	r, err := u.request(ctx, "/site-api/models", "", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return nil, fmt.Errorf("读取模型目录失败 (HTTP %d)", r.StatusCode)
+	}
+	var catalogue struct{ Models []model }
+	err = json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&catalogue)
+	return catalogue.Models, err
 }
 
 func videoOnlyPlatform(platform string) bool {

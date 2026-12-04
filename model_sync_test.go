@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -107,15 +108,17 @@ func TestPendingCatalogRefreshDoesNotBlockWarmSend(t *testing.T) {
 		ch <- piResult{ID: request.ID, Value: true}
 	}()
 	a := &agent{ctx: t.Context(), owner: 7, api: newUpstream(api.URL), pi: pi}
-	a.catalog.snapshot = catalogSnapshot{models: []model{{ID: "original", Group: 3}}, checked: time.Now().Add(-70 * time.Second)}
+	a.catalog.snapshot = catalogSnapshot{models: []model{{ID: "original", Group: 3}}, checked: time.Now().Add(-70 * time.Second), version: "original-revision"}
 	a.api.keyFlights.Store(accountGroup{7, 3}, &keyLookup{value: "test-key", until: time.Now().Add(time.Minute)})
 	actor := modelAccount{user: 7, token: "owner"}
-	bgCtx, closeTab := context.WithCancel(t.Context())
-	defer closeTab()
-	bgDone := make(chan error, 1)
-	go func() { _, err := a.modelCatalog(bgCtx, actor, true); bgDone <- err }()
-	<-started
 	p := &peer{a: a, ctx: t.Context(), user: 7, token: "owner", validated: time.Now(), active: "relay"}
+	assertCachedModelSync(t, p, "original")
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("stale sync did not start a background refresh")
+	}
+	assertCachedModelSync(t, p, "original")
 	send := make(chan error, 1)
 	go func() {
 		_, err := p.call(rpc{Op: "send", Chat: "abcd0000-0000-4000-8000-000000000001", Turn: "abcd0000-0000-4000-8000-000000000002", Text: "hi", Model: "original", Group: 3}, "relay")
@@ -141,10 +144,6 @@ func TestPendingCatalogRefreshDoesNotBlockWarmSend(t *testing.T) {
 	case <-results:
 		t.Fatal("expired authorization reused")
 	case <-time.After(25 * time.Millisecond):
-	}
-	closeTab()
-	if err := <-bgDone; err != context.Canceled {
-		t.Fatalf("closed tab did not detach: %v", err)
 	}
 	unblock()
 	for range n {
@@ -187,9 +186,8 @@ func TestSyncPersonalizedModelRates(t *testing.T) {
 		}
 	}))
 	defer api.Close()
-	a := &agent{ctx: t.Context(), owner: 11, api: newUpstream(api.URL), store: &store{dir: t.TempDir(), meta: map[string]string{}}}
+	upstream := newUpstream(api.URL)
 	account := modelAccount{user: 11, token: "fixture-account"}
-	p := &peer{a: a, ctx: t.Context()}
 	var version string
 	for _, check := range []struct {
 		name, rates, source string
@@ -202,9 +200,8 @@ func TestSyncPersonalizedModelRates(t *testing.T) {
 	} {
 		t.Run(check.name, func(t *testing.T) {
 			rateResponse.Store(check.rates)
-			a.catalog.mu.Lock()
-			a.catalog.snapshot.checked = time.Time{}
-			a.catalog.mu.Unlock()
+			a := &agent{ctx: t.Context(), owner: account.user, api: upstream, store: &store{dir: t.TempDir()}}
+			p := &peer{a: a, ctx: t.Context()}
 			value, err := p.syncModelCatalog(account, version)
 			if err != nil {
 				t.Fatal(err)
@@ -221,30 +218,144 @@ func TestSyncPersonalizedModelRates(t *testing.T) {
 		})
 	}
 	calls := pricingCalls.Load()
-	if _, err := a.api.models(t.Context(), account.token, false); err != nil || pricingCalls.Load() != calls {
+	if _, err := upstream.models(t.Context(), account.token, false); err != nil || pricingCalls.Load() != calls {
 		t.Fatalf("credential refresh requested optional pricing: %v", err)
 	}
 }
 
-func TestFailedRefreshInvalidatesGrantEvenWhenDiskCatalogAvailable(t *testing.T) {
-	var hits atomic.Int32
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.WriteHeader(http.StatusForbidden) }))
-	defer api.Close()
-	a := &agent{ctx: t.Context(), owner: 7, api: newUpstream(api.URL), store: &store{meta: map[string]string{"modelCatalog.7": `[{"id":"old","group_id":3}]`}}}
-	a.catalog.snapshot = catalogSnapshot{checked: time.Now().Add(-75 * time.Second), models: []model{{ID: "old", Group: 3}}}
-	p := &peer{a: a, ctx: t.Context(), active: "relay", user: 7, token: "owner", validated: time.Now()}
-	value, err := p.call(rpc{Op: "models.sync"}, "relay")
-	if err != nil || value.(map[string]any)["offline"] != true {
-		t.Fatalf("display fallback failed: %v %v", value, err)
+func assertCachedModelSync(t *testing.T, p *peer, want string) string {
+	t.Helper()
+	type response struct {
+		value any
+		err   error
 	}
-	if _, err = p.call(rpc{Op: "send", Model: "old", Group: 3}, "relay"); err == nil {
-		t.Fatal("failed verification granted access")
+	done := make(chan response, 1)
+	go func() {
+		value, err := p.call(rpc{Op: "models.sync"}, "relay")
+		done <- response{value, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		result := got.value.(map[string]any)
+		models := result["models"].([]model)
+		if result["offline"] != false || len(models) != 1 || models[0].ID != want {
+			t.Fatalf("unexpected cached catalog: %v", result)
+		}
+		return result["version"].(string)
+	case <-time.After(time.Second):
+		t.Fatal("models.sync blocked on the upstream refresh")
+		return ""
+	}
+}
+
+func TestFailedRefreshInvalidatesGrantEvenWhenDiskCatalogAvailable(t *testing.T) {
+	release := make(chan struct{})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(release) }) }
+	var hits atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/groups/available" {
+			hits.Add(1)
+			<-release
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer api.Close()
+	defer unblock()
+	a := &agent{ctx: t.Context(), owner: 7, api: newUpstream(api.URL), store: &store{meta: map[string]string{"modelCatalog.7": `[{"id":"old","group_id":3}]`}}}
+	a.catalog.snapshot = catalogSnapshot{checked: time.Now().Add(-75 * time.Second), models: []model{{ID: "old", Group: 3}}, version: "old-revision"}
+	p := &peer{a: a, ctx: t.Context(), active: "relay", user: 7, token: "owner", validated: time.Now()}
+	version := assertCachedModelSync(t, p, "old")
+	a.catalog.mu.Lock()
+	flight := a.catalog.flight
+	a.catalog.mu.Unlock()
+	unblock()
+	if flight == nil {
+		t.Fatal("refresh was not scheduled")
+	}
+	select {
+	case <-flight.done:
+	case <-time.After(time.Second):
+		t.Fatal("refresh did not finish")
+	}
+	value, err := p.call(rpc{Op: "models.sync", Version: version}, "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := value.(map[string]any)
+	if result["offline"] != true || result["version"] != version || result["models"] != nil {
+		t.Fatalf("display fallback failed: %v", result)
+	}
+	if _, err = p.call(rpc{Op: "send", Model: "old", Group: 3}, "relay"); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("failed verification did not revoke the warm grant: %v", err)
 	}
 	if hits.Load() != 1 {
 		t.Fatalf("failed lookups caused a retry stampede: %d", hits.Load())
 	}
 	if _, err = a.modelCatalog(t.Context(), modelAccount{user: 9}, false); err == nil {
 		t.Fatal("different account accessed device catalog")
+	}
+}
+
+func TestColdSyncUsesStoredCatalogWhileSendWaitsForLiveGrant(t *testing.T) {
+	release := make(chan struct{})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(release) }) }
+	var groupCalls, keyCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/groups/available":
+			groupCalls.Add(1)
+			<-release
+			io.WriteString(w, `{"code":0,"data":[]}`)
+		case "/site-api/models", "/api/v1/groups/rates":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		default:
+			keyCalls.Add(1)
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+	defer unblock()
+	s := &store{dir: t.TempDir(), meta: map[string]string{"modelCatalog.7": `[{"id":"old","group_id":3}]`}}
+	a := &agent{ctx: t.Context(), owner: 7, api: newUpstream(api.URL), store: s}
+	p := &peer{a: a, ctx: t.Context(), active: "relay", user: 7, token: "owner", validated: time.Now()}
+	version := assertCachedModelSync(t, p, "old")
+	if version != catalogRevision([]byte(s.get("modelCatalog.7"))) {
+		t.Fatalf("stored revision changed during refresh: %v", version)
+	}
+	send := make(chan error, 1)
+	go func() {
+		_, err := p.call(rpc{Op: "send", Chat: "abcd0000-0000-4000-8000-000000000001", Turn: "abcd0000-0000-4000-8000-000000000002", Text: "hi", Model: "old", Group: 3}, "relay")
+		send <- err
+	}()
+	select {
+	case err := <-send:
+		t.Fatalf("send bypassed the pending grant lookup: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-send:
+		if err == nil || !strings.Contains(err.Error(), "账号可用") {
+			t.Fatalf("send did not enforce the refreshed grant: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("send did not finish after refreshing groups")
+	}
+	value, err := p.call(rpc{Op: "models.sync", Version: version}, "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := value.(map[string]any)
+	if fresh := result["models"].([]model); fresh == nil || len(fresh) != 0 || result["version"] == version || result["offline"] != false {
+		t.Fatalf("live empty catalog did not replace stored models: %v", result)
+	}
+	if groupCalls.Load() != 1 || keyCalls.Load() != 0 || s.get("modelCatalog.7") != "[]" {
+		t.Fatalf("group calls = %d, key calls = %d, persisted = %q", groupCalls.Load(), keyCalls.Load(), s.get("modelCatalog.7"))
 	}
 }
 
@@ -351,7 +462,7 @@ func TestSyncCatalogKeepsLiveGroupsWhenEnrichmentOrCacheWriteFails(t *testing.T)
 			}()
 			// The missing directory also makes refreshing the disk cache fail.
 			a := &agent{ctx: t.Context(), engine: "pi", pi: bridge, owner: 7, api: newUpstream(api.URL),
-				store: &store{dir: t.TempDir() + "/absent", meta: map[string]string{"modelCatalog.7": `[{"id":"old-gpt","group_id":3}]`}}}
+				store: &store{dir: t.TempDir() + "/absent", meta: map[string]string{}}}
 			p := &peer{a: a, ctx: t.Context()}
 			value, err := p.syncModelCatalog(modelAccount{user: 7, token: "fixture"}, "")
 			if err != nil {

@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -38,25 +37,6 @@ func windowsTestDirectory(t *testing.T) string {
 		}
 	})
 	return dir
-}
-
-func TestWindowsUpdateScriptRunsCleanupBeforeExtraction(t *testing.T) {
-	h := &hub{installSite: "http://127.0.0.1:17880"}
-	script := h.updateScriptWindows()
-	last := -1
-	for _, statement := range []string{
-		"FetchFile $binary $installer; Verify $installer $agentHash",
-		"& $installer setup -install-root $base -prune",
-		"FetchFile 'pi-runtime.tar.gz' $tgz; Verify $tgz $runtimeHash",
-		"& tar.exe -xzf $tgz -C $stage",
-		"$BindKey | & $installer @opts",
-	} {
-		index := strings.Index(script, statement)
-		if index <= last {
-			t.Fatalf("generated update script is missing or misorders %q", statement)
-		}
-		last = index
-	}
 }
 
 func TestWindowsPruningRetriesLockedFiles(t *testing.T) {
@@ -120,7 +100,8 @@ func TestWindowsPublishedRuntimeUnpacks(t *testing.T) {
 	}
 	entries := []string{"runtime/pi.mjs"}
 	if engine, err := os.ReadFile(filepath.Join(destination, "runtime", "engine")); err == nil && string(bytes.TrimSpace(engine)) == "paseo" {
-		entries = append(entries, "runtime/paseo.mjs", "node_modules/@getpaseo/server/node_modules/.bin/markdown-it")
+		entries = append(entries, "runtime/paseo.mjs", "runtime/paseo-pi.mjs",
+			"node_modules/@getpaseo/server/dist/server/server/agent/providers/pi/history-mapper.js")
 	}
 	for _, entry := range entries {
 		info, err := os.Stat(filepath.Join(destination, entry))

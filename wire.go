@@ -23,6 +23,17 @@ var b64 = base64.RawURLEncoding
 
 const wireLimit = 16 << 20
 
+// A generated image can contain 16 MiB of pixels, encoded once in its JSON
+// result and again in the encrypted relay envelope.
+const largeWireLimit = 32 << 20
+
+func wireWriteTimeout(size int) time.Duration {
+	if size > wireLimit {
+		return 25 * time.Second
+	}
+	return 8 * time.Second
+}
+
 var errWireLimit = errors.New("WebSocket packet exceeds the wire limit")
 
 func randomID(size int) string {
@@ -52,9 +63,14 @@ type socket struct {
 	conn *websocket.Conn
 }
 
-func wrap(c *websocket.Conn) *socket { c.SetReadLimit(wireLimit); return &socket{conn: c} }
+func wrap(c *websocket.Conn) *socket { c.SetReadLimit(largeWireLimit); return &socket{conn: c} }
 func (s *socket) sendBox(peer string, data []byte) error {
-	if b64.EncodedLen(len(data)) > wireLimit {
+	return s.sendBoxLimit(peer, data, wireLimit)
+}
+
+func (s *socket) sendBoxLimit(peer string, data []byte, limit int) error {
+	const envelopeOverhead = 128
+	if b64.EncodedLen(len(data))+envelopeOverhead > limit {
 		return errWireLimit
 	}
 	return s.send(packet{Kind: "box", Peer: peer, Body: b64.EncodeToString(data)})
@@ -65,10 +81,14 @@ func (s *socket) send(p packet) error {
 	if err != nil {
 		return err
 	}
-	if len(b) > wireLimit {
+	limit := wireLimit
+	if p.Kind == "box" {
+		limit = largeWireLimit
+	}
+	if len(b) > limit {
 		return errWireLimit
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), wireWriteTimeout(len(b)))
 	defer cancel()
 	return s.conn.Write(ctx, websocket.MessageText, b)
 }
