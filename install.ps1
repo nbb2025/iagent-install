@@ -16,6 +16,15 @@ $releases = Join-Path $base 'releases'
 [void][IO.Directory]::CreateDirectory($releases)
 $tmp = Join-Path $base ('.stage-' + $PID + '-' + [Guid]::NewGuid().ToString('N').Substring(0,10))
 [void][IO.Directory]::CreateDirectory($tmp)
+function Invoke-CheckedNative([scriptblock]$command, [string]$failure) {
+  # Windows PowerShell 5.1 can treat redirected native stderr as a PowerShell error.
+  $ErrorActionPreference = 'Continue'
+  $PSNativeCommandUseErrorActionPreference = $false
+  # A command that fails to start may leave the previous exit code intact.
+  $global:LASTEXITCODE = 1
+  & $command
+  if ($global:LASTEXITCODE -ne 0) { throw $failure }
+}
 function Download($url, $dest, $label, [switch]$Workbench, [switch]$FollowRedirect) {
   Write-Host "  Downloading $label"
   $options = @('-fsS', '--retry', '2')
@@ -24,18 +33,19 @@ function Download($url, $dest, $label, [switch]$Workbench, [switch]$FollowRedire
   }
   if ($FollowRedirect) { $options += '-L' }
   if ($Workbench -and $Pin) { $options += @('-k', '--pinnedpubkey', $Pin) }
-  & curl.exe @options $url -o $dest
-  if ($LASTEXITCODE -ne 0) { throw "Download failed: $label" }
+  Invoke-CheckedNative { & curl.exe @options $url -o $dest } "Download failed: $label"
 }
 $cnbBase = if ($env:IAGENT_CNB_BASE) { $env:IAGENT_CNB_BASE } else { 'https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download' }
-$siteHost = try { ([Uri]$Site).DnsSafeHost.ToLowerInvariant() } catch { '' }
-$isLoopback = $siteHost -in @('localhost', '127.0.0.1', '::1')
+$siteUri = [Uri]$Site
+$isProduction = $siteUri.IsAbsoluteUri -and $siteUri.Scheme -eq 'https' -and -not $siteUri.UserInfo -and $siteUri.DnsSafeHost -eq 'ai.iagent.dev'
+$useCNB = -not $Pin -and $env:IAGENT_INSTALL_SOURCE -cne 'site' -and
+  ($isProduction -or $env:IAGENT_INSTALL_SOURCE -ceq 'cnb' -or $env:IAGENT_CNB_BASE)
 function FetchFile($file, $dest) {
   Download "$Site/install/$file" $dest $file -Workbench
 }
 function FetchAsset($file, $dest, $sha) {
-  if ($ControlPlane -or (-not $Pin -and ($env:IAGENT_INSTALL_SOURCE -eq 'cnb' -or (-not $isLoopback -and $env:IAGENT_INSTALL_SOURCE -ne 'site')) -and $cnbBase)) {
-    Download "$cnbBase/$file" $dest $file -FollowRedirect
+  if ($useCNB) {
+    Download "$($cnbBase.TrimEnd('/'))/$file" $dest $file -FollowRedirect
     Verify $dest $sha
     return
   }
@@ -47,22 +57,68 @@ function Verify($file, $sha) {
 function Test-NodeVersion($path) {
   if (-not $path -or -not [IO.File]::Exists($path)) { return $false }
   try {
-    & $path -e 'const [m,n]=process.versions.node.split(String.fromCharCode(46)).map(Number);process.exit(m>22||(m===22&&n>=19)?0:1)' 2>$null | Out-Null
-    return $LASTEXITCODE -eq 0
+    Invoke-CheckedNative {
+      & $path -e 'const [m,n]=process.versions.node.split(String.fromCharCode(46)).map(Number);process.exit(m>22||(m===22&&n>=19)?0:1)' 2>$null | Out-Null
+    } 'iAgent requires Node.js 22.19.0 or later.'
+    return $true
   } catch {
     return $false
   }
 }
+function Get-FastestNodeMirror([string[]]$urls) {
+  $probes = [Collections.Generic.List[object]]::new()
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  try {
+    $curl = (Get-Command curl.exe -CommandType Application | Select-Object -First 1).Source
+    foreach ($url in $urls) {
+      $process = [Diagnostics.Process]::new()
+      $probes.Add(@{ Url = $url; Process = $process })
+      try {
+        $process.StartInfo.FileName = $curl
+        $process.StartInfo.Arguments = "-fsI -L --connect-timeout 2 --max-time 3 -o NUL `"$url`""
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.RedirectStandardError = $true
+        if ($process.Start()) {
+          [void]$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+          [void]$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        }
+      } catch { }
+    }
+    while ($timer.ElapsedMilliseconds -lt 3200) {
+      $running = $false
+      $winner = $null
+      $firstExit = [DateTime]::MaxValue
+      foreach ($probe in $probes) {
+        try {
+          if (-not $probe.Process.HasExited) {
+            $running = $true
+          } elseif ($probe.Process.ExitCode -eq 0 -and $probe.Process.ExitTime -lt $firstExit) {
+            $winner = $probe.Url
+            $firstExit = $probe.Process.ExitTime
+          }
+        } catch { }
+      }
+      if ($winner) { return $winner }
+      if (-not $running) { break }
+      Start-Sleep -Milliseconds 25
+    }
+  } catch { } finally {
+    foreach ($probe in $probes) {
+      try { if (-not $probe.Process.HasExited) { $probe.Process.Kill() } } catch { }
+      try { $probe.Process.Dispose() } catch { }
+    }
+  }
+}
 function StageRuntime($part, $sha) {
   $stageArgs = @('setup', '-install-root', $base, '-staging-dir', $tmp, '-stage-runtime', $part, '-runtime-sha', $sha)
-  & $installer @stageArgs
-  if ($LASTEXITCODE -ne 0) { throw "Could not prepare the iAgent runtime component: $part" }
+  Invoke-CheckedNative { & $installer @stageArgs } "Could not prepare the iAgent runtime component: $part"
   if (-not (Test-Path -LiteralPath (Join-Path $stage ".$part.sha256"))) {
     $archive = "runtime-$part.tar.gz"
     $path = Join-Path $tmp $archive
     FetchAsset $archive $path $sha
-    & $installer @stageArgs
-    if ($LASTEXITCODE -ne 0) { throw "Could not unpack the iAgent runtime component: $part" }
+    Invoke-CheckedNative { & $installer @stageArgs } "Could not unpack the iAgent runtime component: $part"
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
   }
 }
@@ -119,21 +175,31 @@ try {
     $runtimeHash = (Get-FileHash -LiteralPath $digests -Algorithm SHA256).Hash.ToLowerInvariant()
   }
   if (-not $agentHash -or -not $runtimeHash) { throw 'Missing Windows hashes in the release manifest.' }
-  $release = Join-Path $releases ($agentHash.Substring(0,16) + '-' + $runtimeHash.Substring(0,16))
+  $computerAsset = "computer-windows-$arch.exe"
+  $computerHash = $hashes[$computerAsset]
+  $releaseRuntimeHash = $runtimeHash
+  if ($computerHash) {
+    $digests = Join-Path $tmp 'release-digests'
+    [IO.File]::WriteAllText($digests, "$runtimeHash $computerHash", [Text.Encoding]::ASCII)
+    $releaseRuntimeHash = (Get-FileHash -LiteralPath $digests -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  $release = Join-Path $releases ($agentHash.Substring(0,16) + '-' + $releaseRuntimeHash.Substring(0,16))
   $installer = Join-Path $release 'agent.exe'
   $staging = @()
   Write-Host '[2/6] Preparing the iAgent executable'
   if (-not (Test-Path -LiteralPath $release)) {
     $installer = Join-Path $tmp 'agent.exe'
     $currentAgent = $null
+    $currentComputer = $null
     $pointer = Join-Path $base 'current.json'
-    if ($split -and [IO.File]::Exists($pointer)) {
+    if ([IO.File]::Exists($pointer)) {
       try {
         $current = [IO.File]::ReadAllText($pointer) | ConvertFrom-Json
         $currentAgent = Join-Path $current.path 'agent.exe'
+        $currentComputer = Join-Path $current.path 'iagent-computer.exe'
       } catch { }
     }
-    if ($currentAgent -and [IO.File]::Exists($currentAgent) -and (Get-FileHash -LiteralPath $currentAgent -Algorithm SHA256).Hash -eq $agentHash) {
+    if ($split -and $currentAgent -and [IO.File]::Exists($currentAgent) -and (Get-FileHash -LiteralPath $currentAgent -Algorithm SHA256).Hash -eq $agentHash) {
       Write-Host '  Reusing the verified local iAgent executable'
       Copy-Item -LiteralPath $currentAgent -Destination $installer
       Verify $installer $agentHash
@@ -141,7 +207,9 @@ try {
       FetchAsset $binary $installer $agentHash; Verify $installer $agentHash
     }
     # Use the setup lock and running Agent check before removing older releases.
-    try { & $installer setup -install-root $base -prune *> $null } catch { }
+    try {
+      Invoke-CheckedNative { & $installer setup -install-root $base -prune *> $null } 'Could not prune older releases.'
+    } catch { }
     $staging = @('-staging-dir', $tmp)
     $stage = Join-Path $tmp 'release'
     [void][IO.Directory]::CreateDirectory($stage)
@@ -154,9 +222,17 @@ try {
       $tgz = Join-Path $tmp 'pi.tgz'
       FetchAsset 'pi-runtime.tar.gz' $tgz $runtimeHash; Verify $tgz $runtimeHash
       Write-Host '  Extracting pi-runtime.tar.gz'
-      & tar.exe -xzf $tgz -C $stage
-      if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the iAgent runtime.' }
+      Invoke-CheckedNative { & tar.exe -xzf $tgz -C $stage } 'Could not unpack the iAgent runtime.'
       Remove-Item -LiteralPath $tgz -Force -ErrorAction SilentlyContinue
+    }
+    if ($computerHash) {
+      $computer = Join-Path $stage 'iagent-computer.exe'
+      if ($currentComputer -and [IO.File]::Exists($currentComputer) -and (Get-FileHash -LiteralPath $currentComputer -Algorithm SHA256).Hash -eq $computerHash) {
+        Copy-Item -LiteralPath $currentComputer -Destination $computer
+      } else {
+        FetchAsset $computerAsset $computer $computerHash
+      }
+      Verify $computer $computerHash
     }
   } else {
     Write-Host '  Reusing the installed iAgent executable'
@@ -173,29 +249,13 @@ try {
   }
   if (-not $suitable) {
     $download = Join-Path $tmp 'node.exe'
-    $probeLatency = {
-      param($probeUrl)
-      $sw = [System.Diagnostics.Stopwatch]::StartNew()
-      & curl.exe -fsSI --connect-timeout 1 --max-time 2 -o NUL $probeUrl 2>$null
-      $sw.Stop()
-      if ($LASTEXITCODE -eq 0) { return $sw.ElapsedMilliseconds }
-      return 999999
-    }
-    $globalMs = & $probeLatency 'https://nodejs.org/dist/v24.21.0/SHASUMS256.txt'
-    $cnMs = & $probeLatency 'https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0/SHASUMS256.txt'
-    if ($globalMs -lt $cnMs) {
-      $nodeMirrors = @(
-        "https://nodejs.org/dist/v24.21.0/win-$nodeArch/node.exe",
-        "https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0/win-$nodeArch/node.exe",
-        "https://cdn.npmmirror.com/binaries/node/v24.21.0/win-$nodeArch/node.exe"
-      )
-    } else {
-      $nodeMirrors = @(
-        "https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0/win-$nodeArch/node.exe",
-        "https://cdn.npmmirror.com/binaries/node/v24.21.0/win-$nodeArch/node.exe",
-        "https://nodejs.org/dist/v24.21.0/win-$nodeArch/node.exe"
-      )
-    }
+    $nodeMirrors = @(
+      "https://mirrors.cloud.tencent.com/nodejs-release/v24.21.0/win-$nodeArch/node.exe",
+      "https://cdn.npmmirror.com/binaries/node/v24.21.0/win-$nodeArch/node.exe",
+      "https://nodejs.org/dist/v24.21.0/win-$nodeArch/node.exe"
+    )
+    $nodeWinner = Get-FastestNodeMirror $nodeMirrors
+    if ($nodeWinner) { $nodeMirrors = @($nodeWinner) + @($nodeMirrors | Where-Object { $_ -ne $nodeWinner }) }
     $nodeOk = $false
     foreach ($nodeUrl in $nodeMirrors) {
       try {
@@ -229,8 +289,7 @@ try {
   if ($ControlPlane) { $opts += '-control-plane' }
   # Setup publishes the staging directory, starts the Agent and prunes after committing current.json.
   Write-Host '[5/6] Verifying the release, binding the device, and starting iAgent'
-  $BindKey | & $installer @opts
-  if ($LASTEXITCODE -ne 0) { throw 'Agent installation or update failed.' }
+  Invoke-CheckedNative { $BindKey | & $installer @opts } 'Agent installation or update failed.'
   Write-Host '[6/6] Configuring iAgent to start at sign-in'
   Set-iAgentLoginStartup
   Write-Host 'iAgent will start automatically when this user signs in.'

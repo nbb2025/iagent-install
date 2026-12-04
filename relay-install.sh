@@ -42,7 +42,12 @@ inst_unit="iagent-relay@$port.service"
 bin=/usr/local/bin/iagent-relay
 user=iagent-relay
 asset=agent-linux-$arch
-base=${IAGENT_CNB_BASE:-https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download}
+base=$site/install
+site_host=$(printf '%s' "${authority%%:*}" | tr '[:upper:]' '[:lower:]')
+if [ "${IAGENT_INSTALL_SOURCE:-}" != site ] &&
+  { [ "$site_host" = ai.iagent.dev ] || [ "${IAGENT_INSTALL_SOURCE:-}" = cnb ] || [ -n "${IAGENT_CNB_BASE:-}" ]; }; then
+  base=${IAGENT_CNB_BASE:-https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download}
+fi
 
 has_managed_install() {
   if [ -f "$config/service" ] || [ -f "$config/created-uid" ]; then
@@ -101,7 +106,7 @@ fetch() {
 fetch "$site/site-api/coding/sha256.txt" "$tmp/sha256.txt"
 expected=$(awk -v asset="$asset" '$2 == asset && length($1) == 64 && $1 ~ /^[a-f0-9]+$/ {print $1}' "$tmp/sha256.txt")
 [ "${#expected}" -eq 64 ] || fail "No valid checksum for $asset."
-fetch "$base/$asset" "$tmp/relay"
+fetch "${base%/}/$asset" "$tmp/relay"
 printf '%s  %s\n' "$expected" "$tmp/relay" | sha256sum -c -
 
 install -d -m 0700 "$config" "$instances"
