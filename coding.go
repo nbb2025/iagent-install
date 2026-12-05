@@ -28,6 +28,7 @@ type proposal struct {
 type toolInput struct {
 	Model, OverrideModel, SessionToken, Mode, Permission                    string
 	User, Group, ImageGroupID                                               int64
+	ImageAutomatic, ImageEdit                                               bool
 	CacheVersion                                                            uint64
 	ID, Chat, Project, Tool, Path, Text, Version, Old, Replacement, Command string
 	Options                                                                 []string
@@ -41,6 +42,7 @@ type imageCredential struct {
 	Protocol    string `json:"protocol"`
 	CanGenerate bool   `json:"canGenerate"`
 	CanEdit     bool   `json:"canEdit"`
+	EditModel   string `json:"editModel,omitempty"`
 }
 
 func (a *agent) resolveImageCredential(ctx context.Context, q toolInput) (imageCredential, error) {
@@ -48,7 +50,8 @@ func (a *agent) resolveImageCredential(ctx context.Context, q toolInput) (imageC
 	if err != nil || user.ID != a.owner || user.ID != q.User {
 		return imageCredential{}, errors.New("登录已失效，请重新连接设备")
 	}
-	if q.ImageGroupID < 0 || !imageModelID.MatchString(q.Model) || (q.OverrideModel != "" && !imageModelID.MatchString(q.OverrideModel)) {
+	if q.ImageGroupID < 0 || q.ImageGroupID > 1<<53-1 || (q.ImageAutomatic && q.ImageGroupID != 0) ||
+		!imageModelID.MatchString(q.Model) || (q.OverrideModel != "" && !imageModelID.MatchString(q.OverrideModel)) {
 		return imageCredential{}, fmt.Errorf("生图分组或模型无效，%s", imageSelectionHelp)
 	}
 	account := modelAccount{user: user.ID, token: q.SessionToken}
@@ -56,15 +59,38 @@ func (a *agent) resolveImageCredential(ctx context.Context, q toolInput) (imageC
 	if err != nil {
 		return imageCredential{}, err
 	}
-	group, model, err := catalog.resolve(q.ImageGroupID, q.Group, q.Model, q.OverrideModel)
+	var group int64
+	var model imageModel
+	if q.ImageAutomatic && q.OverrideModel == "" {
+		group, model, err = catalog.automatic(q.Group, q.ImageEdit)
+	} else if q.ImageAutomatic {
+		group, model, err = catalog.resolve(0, q.Group, q.OverrideModel, "")
+	} else {
+		group, model, err = catalog.resolve(q.ImageGroupID, q.Group, q.Model, q.OverrideModel)
+	}
 	if err != nil {
 		return imageCredential{}, err
 	}
-	key, err := a.api.chatKeyGrant(ctx, account.token, account.user, group)
+	imageGroup := catalog.group(group)
+	editModel := imageGroup.pairedEdit(model)
+	key, err := a.api.imageKeyGrant(ctx, account, group, a.store, func() error {
+		latest, err := a.imageCatalog(ctx, account)
+		if err != nil {
+			return err
+		}
+		current := latest.group(group)
+		item, found := current.model(model.ID)
+		if !found || current.Platform != imageGroup.Platform || item.Protocol != model.Protocol ||
+			item.CanGenerate != model.CanGenerate || item.CanEdit != model.CanEdit || current.pairedEdit(item) != editModel {
+			return fmt.Errorf("生图分组或模型已变更，%s", imageSelectionHelp)
+		}
+		return nil
+	})
 	if err != nil {
 		return imageCredential{}, err
 	}
-	return imageCredential{keyGrant: key, GroupID: group, Model: model.ID, Protocol: model.Protocol, CanGenerate: model.CanGenerate, CanEdit: model.CanEdit}, nil
+	return imageCredential{keyGrant: key, GroupID: group, Model: model.ID, Protocol: model.Protocol,
+		CanGenerate: model.CanGenerate, CanEdit: model.CanEdit, EditModel: editModel}, nil
 }
 
 func (a *agent) pendingCommands(chat string) []proposal {
@@ -106,10 +132,10 @@ func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem erro
 	if q.Tool == "credentials.image.invalidate" {
 		// The runtime holds this version from a resolved image credential.
 		// It stays scoped to that group even if the catalog grant was revoked.
-		if q.User <= 0 || q.User != a.owner || q.ImageGroupID <= 0 || q.CacheVersion == 0 {
+		if q.User <= 0 || q.User != a.owner || q.ImageGroupID <= 0 || q.ImageGroupID > 1<<53-1 || q.CacheVersion == 0 {
 			return nil, errors.New("无效的生图凭据版本")
 		}
-		a.api.invalidateChatKeyVersion(q.User, q.ImageGroupID, q.CacheVersion)
+		a.api.invalidateImageKey(q.User, q.ImageGroupID, q.CacheVersion)
 		return nil, nil
 	}
 	if q.Tool == "ask_user" {

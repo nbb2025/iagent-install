@@ -33,7 +33,7 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
       let body = ''
       for await (const part of req) body += part
       const request = JSON.parse(body)
-      if (req.url === '/v1/images/generations') {
+      if (req.url === '/images/generations') {
         generated.push({ request, authorization: req.headers.authorization })
         if (rejectImage) {
           res.writeHead(403, { 'Content-Type': 'application/json' })
@@ -76,7 +76,7 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
           !request.input.slice(request.input.indexOf(userPrompt) + 1).some(message => message.type === 'function_call_output')) {
         const call = { type: 'function_call', id: 'fc_' + n, call_id: 'call_' + n, name: requestedTool, arguments: '', status: 'in_progress' }
         const args = JSON.stringify(requestedTool === 'web_search'
-          ? { query: '  hosted query  ' } : { items: [{ prompt: 'A sample image' }] })
+          ? { query: '  hosted query  ' } : { items: [{ prompt: 'A sample image', images: null }] })
         event('response.output_item.added', { output_index: 0, item: call })
         event('response.function_call_arguments.delta', { item_id: call.id, output_index: 0, delta: args })
         event('response.function_call_arguments.done', { item_id: call.id, output_index: 0, arguments: args })
@@ -124,7 +124,8 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
     if (msg.event === 'tool' && msg.value.tool === 'credentials.invalidate') invalidations.push(msg.value)
     if (msg.event === 'tool' && msg.value.tool === 'credentials.image.resolve') {
       imageResolutions.push(msg.value)
-      const value = { groupId: 4, model: msg.value.model, key: 'image-fixture-key', cacheVersion: 8,
+      const value = { groupId: 4, model: msg.value.imageAutomatic ? 'gpt-image-2.5-sunburst' : msg.value.model,
+        key: 'image-fixture-key', cacheVersion: 8,
         protocol: 'openai-images', canGenerate: true, canEdit: true }
       processHandle.stdin.write(JSON.stringify({ op: 'tool.result', id: msg.value.id, value }) + '\n')
     }
@@ -346,7 +347,7 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
     sessionToken: 'test-session', grantCheckedAt: 1, key: 'stale-key' })
   const generatedPage = await idle(imageChat)
   assert.deepEqual(generated, [{ request: { model: selection.model, prompt: 'A sample image', n: 1,
-    size: '1024x1024', quality: 'high', output_format: 'png' }, authorization: 'Bearer image-fixture-key' }], JSON.stringify({
+    size: '1024x1024', quality: 'high', output_format: 'png', moderation: 'auto' }, authorization: 'Bearer image-fixture-key' }], JSON.stringify({
     requests: calls.slice(-6).map(call => ({ model: call.model, tools: declaredTools(call).map(tool => tool.name),
       user: JSON.stringify(call.input?.findLast(m => m.role === 'user')?.content || '').slice(0, 140) })),
     messages: generatedPage.messages.slice(-3),
@@ -391,4 +392,14 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   assert.equal(imageResolutions.length, 2)
   assert.ok(!declaredTools(calls.at(-1)).some(tool => tool.name === 'generate_images'))
 
+  rejectImage = false
+  await rpc('capabilities.set', { capabilities: { imageGeneration: { groupId: null, model: '' } } })
+  const automaticChat = randomUUID()
+  await send(false, { chat: automaticChat, text: 'GENERATED_IMAGE_FIXTURE', user: 7,
+    sessionToken: 'test-session', grantCheckedAt: Date.now(), key: 'active-chat-key' })
+  await idle(automaticChat)
+  assert.equal(imageResolutions.length, 3)
+  assert.deepEqual([imageResolutions[2].model, imageResolutions[2].imageAutomatic], ['gpt-image-1', true])
+  assert.equal(generated.length, 3)
+  assert.equal(generated[2].request.model, 'gpt-image-2.5-sunburst')
 })

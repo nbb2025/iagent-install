@@ -15,6 +15,7 @@ const maxImageChunkBytes = 512 * 1024
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const generatedName = /^generated-(?:shot-)?[a-f0-9-]+\.(png|jpe?g|webp)$/i
 const taskId = /^[a-zA-Z0-9_-]{1,128}$/
+const taskPath = /^\/(?:site-api\/image-tasks|(?:v1\/)?images\/tasks)\/([A-Za-z0-9_-]{1,128})$/
 const success = new Set(['completed', 'complete', 'done', 'succeeded', 'success'])
 const failure = new Set(['failed', 'error', 'expired'])
 const cancellation = new Set(['cancelled', 'canceled'])
@@ -22,10 +23,13 @@ const protocols = new Set(['openai-images', 'gemini-generate', 'grok-images', 'g
 const selectImageModel = '请在「工作台设置 → 设备能力」重新选择生图分组和模型'
 const readTimeout = 20_000
 const generationTimeout = 180_000
+const asyncGenerationTimeout = 31 * 60_000
+const imageConcurrency = 2
 const maxPayload = Math.ceil(MAX_IMAGE_BYTES / 3) * 4 * 10 + 65536
 const riffSignature = Buffer.from('RIFF')
 const webpSignature = Buffer.from('WEBP')
 const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const pngHeader = Buffer.from('IHDR')
 
 function imageError(errorCode, message, details) {
   return Object.assign(new Error(message), { errorCode }, details)
@@ -51,11 +55,11 @@ export function validateImageRequest(args) {
     if (!Number.isInteger(copies) || copies < 1 || (count += copies) > 10) {
       throw imageError('IMAGE_INVALID_REQUEST', '一次最多生成 10 张图片，每项张数须为正整数')
     }
-    const images = item.images === undefined ? [] : item.images
+    const images = item.images ?? []
     if (!Array.isArray(images) || images.length > 4 || images.some(file => typeof file !== 'string' || !file.trim() || file.length > 4096 || file.includes('\0'))) {
       throw imageError('IMAGE_INVALID_REQUEST', '每项最多提供 4 个本地参考图路径')
     }
-    return { prompt: item.prompt, count: copies, images }
+    return { prompt: item.prompt.trim(), count: copies, images: images.map(file => file.trim()) }
   })
   return { items, model: args.model === undefined ? '' : validateImageModel(args.model) }
 }
@@ -121,6 +125,17 @@ export function imageType(bytes) {
   throw imageError('IMAGE_INVALID_FORMAT', '图片格式须为 PNG、JPEG 或 WebP')
 }
 
+function generatedImageType(bytes) {
+  if (bytes.length > MAX_IMAGE_BYTES) throw imageError('IMAGE_TOO_LARGE', '图片数据超出大小限制')
+  const type = imageType(bytes)
+  if ((type.extension === 'png' && (bytes.length < 24 || !bytes.subarray(12, 16).equals(pngHeader))) ||
+      (type.extension === 'jpg' && (bytes.length <= 4 || bytes.readUInt16BE(bytes.length - 2) !== 0xffd9)) ||
+      (type.extension === 'webp' && bytes.length < 16)) {
+    throw imageError('IMAGE_INVALID_FORMAT', '图片格式须为 PNG、JPEG 或 WebP')
+  }
+  return type
+}
+
 async function generatedImagePath(piHome, chat, name) {
   if (typeof name !== 'string' || !generatedName.test(name)) throw imageError('IMAGE_INVALID_PATH', '生成图片文件名无效')
   const directory = await generatedDirectory(piHome, chat)
@@ -167,22 +182,23 @@ async function readReferences({ piHome, chat, project }, files) {
     generatedDirectory(piHome, chat),
     sessionDirectory(piHome, 'message-files', chat),
   ].map(root => Promise.resolve(root).catch(error => { if (error.code === 'ENOENT') return null; throw error })))
+  const base = roots[0] || roots[1]
   const images = []
   let available = 32 * MiB
   for (const input of files) {
     let data
     try {
       if (!isAbsolute(input) && /^[a-z][a-z\d+.-]*:/i.test(input) || /^(?:[/\\]{2}|\\[?.]\\)/.test(input)) throw new Error()
-      if (!isAbsolute(input) && !project) throw new Error()
-      const path = await realpath(resolve(project || piHome, input))
+      if (!isAbsolute(input) && !base) throw new Error()
+      const path = await realpath(isAbsolute(input) ? input : resolve(base, input))
       if (!roots.some(root => root && contained(root, path))) throw new Error()
-      data = await boundedFile(path, available)
+      data = await boundedFile(path, Math.min(available, MAX_IMAGE_BYTES))
     } catch (error) {
       if (error.errorCode === 'IMAGE_TOO_LARGE') throw error
       throw imageError('IMAGE_INVALID_PATH', '参考图须位于当前项目、当前会话的生成目录或附件目录内')
     }
     available -= data.length
-    images.push({ data, ...imageType(data) })
+    images.push({ data, ...generatedImageType(data) })
   }
   return images
 }
@@ -191,7 +207,8 @@ const privateV4 = new BlockList()
 for (const [network, bits] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
   ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
-  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['198.51.100.0', 24],
+  ['192.31.196.0', 24], ['192.52.193.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16], ['192.175.48.0', 24],
+  ['198.18.0.0', 15], ['198.51.100.0', 24],
   ['203.0.113.0', 24], ['224.0.0.0', 3], ['168.63.129.16', 32],
 ]) privateV4.addSubnet(network, bits)
 const globalV6 = new BlockList()
@@ -199,6 +216,22 @@ globalV6.addSubnet('2000::', 3, 'ipv6')
 const specialV6 = new BlockList()
 for (const [network, bits] of [['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]]) {
   specialV6.addSubnet(network, bits, 'ipv6')
+}
+
+const fakeIpRanges = new BlockList()
+fakeIpRanges.addSubnet('198.18.0.0', 15)
+fakeIpRanges.addSubnet('::c612:0', 111, 'ipv6') // IPv4-compatible form of the benchmark range.
+fakeIpRanges.addSubnet('2001:2::', 48, 'ipv6')
+fakeIpRanges.addSubnet('fc00::', 18, 'ipv6')
+
+function isProxyFakeIpAddress(address) {
+  const family = isIP(address)
+  return family !== 0 && !address.includes('%') && fakeIpRanges.check(address, family === 4 ? 'ipv4' : 'ipv6')
+}
+
+function isPublicImageHostname(host) {
+  const name = host.toLowerCase().replace(/\.+$/, '')
+  return /^[a-z\d-]+(?:\.[a-z\d-]+)+$/.test(name) && !/\.(localhost|local|internal|arpa|lan|localdomain)$/.test(name)
 }
 
 export function publicImageAddress(address) {
@@ -219,17 +252,36 @@ async function boundedBytes(body, length, limit) {
   return Buffer.concat(chunks, size)
 }
 
-export async function downloadGeneratedImage(raw, signal, resolveHost = lookup, get) {
+export async function downloadGeneratedImage(raw, signal, resolveHost = lookup, get, fetchImpl = fetch) {
   signal = AbortSignal.any([signal, AbortSignal.timeout(readTimeout)])
   let url
   try { url = new URL(raw) } catch { throw imageError('IMAGE_INVALID_URL', '图片下载地址无效') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
     throw imageError('IMAGE_INVALID_URL', '图片下载地址无效')
   }
+  signal.throwIfAborted()
   const host = url.hostname.replace(/^\[|\]$/g, '')
   const family = isIP(host)
   const addresses = family ? [{ address: host, family }] : await resolveHost(host, { all: true })
   signal.throwIfAborted()
+  // A TUN resolver can return its own placeholder for every address of an HTTPS hostname.
+  // Keep the hostname for proxy-aware fetch. Literal and mixed answers must pass the pinned policy.
+  if (!family && url.protocol === 'https:' && isPublicImageHostname(host) && addresses.length &&
+      addresses.every(({ address }) => isProxyFakeIpAddress(address))) {
+    let response
+    try { response = await fetchImpl(url, { signal, redirect: 'error' }) }
+    catch {
+      signal.throwIfAborted()
+      throw imageError('IMAGE_DOWNLOAD_FAILED', '无法下载生成图片')
+    }
+    if (!response.ok || response.redirected) {
+      await response.body?.cancel()
+      throw imageError('IMAGE_DOWNLOAD_FAILED', '无法下载生成图片', { httpStatus: response.status })
+    }
+    const bytes = await responseBytes(response, MAX_IMAGE_BYTES)
+    generatedImageType(bytes)
+    return bytes
+  }
   if (!addresses.length || addresses.some(({ address }) => !publicImageAddress(address))) {
     throw imageError('IMAGE_UNSAFE_URL', '图片下载地址指向非公网网络')
   }
@@ -250,17 +302,21 @@ export async function downloadGeneratedImage(raw, signal, resolveHost = lookup, 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw imageError('IMAGE_DOWNLOAD_FAILED', '无法下载生成图片', { httpStatus: response.statusCode })
     }
-    return await boundedBytes(response, response.headers['content-length'], MAX_IMAGE_BYTES)
+    const bytes = await boundedBytes(response, response.headers['content-length'], MAX_IMAGE_BYTES)
+    generatedImageType(bytes)
+    return bytes
   } finally { response.destroy() }
 }
 
-async function responseText(response, limit = maxPayload) {
+async function responseBytes(response, limit) {
   if (Number(response.headers.get('content-length')) > limit) {
     await response.body?.cancel()
     throw imageError('IMAGE_TOO_LARGE', '图片数据超出大小限制')
   }
-  return (await boundedBytes(response.body, null, limit)).toString('utf8')
+  return boundedBytes(response.body, null, limit)
 }
+
+const responseText = async (response, limit = maxPayload) => (await responseBytes(response, limit)).toString('utf8')
 
 const isRecord = value => value && typeof value === 'object' && !Array.isArray(value)
 const unwrap = value => value?.code === 0 && isRecord(value.data) ? value.data : value
@@ -286,7 +342,7 @@ function upstreamDetails(value) {
 
 function groupPolicy(details) {
   const message = details.upstreamMessage ?? ''
-  return /(?:model[_ -](?:not|denied|unavailable|unsupported)|(?:invalid|unsupported)[_ -]model|group[_ -](?:not|disabled|denied)|permission[_ -](?:denied|error))/i.test(details.upstreamCode ?? '') ||
+  return /(?:model[_ -](?:not|denied|unavailable|unsupported)|(?:invalid|unsupported)[_ -](?:model|group)|group[_ -](?:not|disabled|denied)|permission[_ -](?:denied|error))/i.test(details.upstreamCode ?? '') ||
     /(?:not supported for this platform|(?:model|group).{0,80}(?:not (?:allowed|available|found|supported)|does not (?:exist|support)|disabled|denied)|分组|模型.{0,20}(?:不可用|不存在|不支持|未授权))/i.test(message)
 }
 
@@ -303,12 +359,14 @@ async function rejectedResponse(response) {
   }
 }
 
-function unavailableAsyncRoute(status, { details, hasTask, unreadable }) {
+function unavailableRoute(status, { details, hasTask, unreadable }) {
   if (hasTask || unreadable || groupPolicy(details)) return false
   const message = details.upstreamMessage ?? ''
   if (status === 409) return /异步生图未启用|async(?:hronous)? image (?:generation|tasks?).*(?:disabled|not enabled)/i.test(message)
   if (status === 405 || status === 501) return true
-  return status === 404 && (!message || /^(?:404(?: page)?\s+)?not found[.!]?$|\b(?:route|endpoint|path|page)\b.{0,80}\b(?:not found|unavailable|does not exist|missing)\b|cannot post\s+\//i.test(message))
+  if (status !== 404) return false
+  if (!message) return details.upstreamCode === undefined || String(details.upstreamCode) === '404'
+  return /^(?:404(?: page)?\s+)?not found[.!]?$|\b(?:route|endpoint|path|page)\b.{0,80}\b(?:not found|unavailable|does not exist|missing)\b|cannot post\s+\//i.test(message)
 }
 
 function gatewayError(stage, httpStatus, details, options = {}) {
@@ -337,13 +395,11 @@ function completedTask(task) {
 
 async function pollTask(request, webOrigin, id, task, response, headers, signal) {
   let path = '/site-api/image-tasks/' + id
-  try {
-    const url = new URL(task.poll_url ?? response.headers.get('location'), webOrigin)
-    const allowed = /^\/(?:site-api\/image-tasks|(?:v1\/)?images\/tasks)\/([A-Za-z0-9_-]{1,128})$/
-    if (url.origin === new URL(webOrigin).origin && !url.username && !url.password && allowed.exec(url.pathname)?.[1] === id) {
-      path = url.pathname + url.search
-    }
-  } catch {}
+  const location = task.poll_url ?? response.headers.get('location')
+  const url = typeof location === 'string' && location.length <= 2048 ? URL.parse(location, webOrigin) : null
+  if (url?.origin === new URL(webOrigin).origin && !url.username && !url.password && taskPath.exec(url.pathname)?.[1] === id) {
+    path = url.pathname + url.search
+  }
   let failures = 0
   let delay = pollDelay(response)
   try {
@@ -356,20 +412,27 @@ async function pollTask(request, webOrigin, id, task, response, headers, signal)
       }
       if (failure.has(state)) throw gatewayError('upstream', status, upstreamDetails(task.error), { taskId: id })
       await sleep(delay, undefined, { signal })
-      try { response = await request(new URL(path, webOrigin), readTimeout, { headers }) }
-      catch { signal.throwIfAborted(); response = null }
-      if (!response || transient(response.status)) {
-        const rejected = response && await rejectedResponse(response)
+      let next, nextTask
+      try {
+        next = await request(webOrigin + path, readTimeout, { headers })
+        if (next.ok) nextTask = await payload(next)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error.errorCode === 'IMAGE_TOO_LARGE') throw error
+      }
+      if (!next || transient(next.status) || (next.ok && !nextTask)) {
+        const rejected = next && !next.ok && await rejectedResponse(next)
         if (++failures >= 5) {
           throw imageError('IMAGE_TASK_QUERY_INTERRUPTED', '生图任务查询中断，服务可能仍在处理', {
-            httpStatus: response?.status, ...rejected?.details,
+            httpStatus: next?.status, ...rejected?.details,
           })
         }
         delay = Math.min(delay * 2, 30_000)
         continue
       }
+      response = next
       if (!response.ok) throw gatewayError('poll', response.status, (await rejectedResponse(response)).details)
-      task = await payload(response)
+      task = nextTask
       if ((task.task_id ?? task.id) !== id) throw imageError('IMAGE_INVALID_RESPONSE', '生图任务标识不匹配')
       failures = 0
       delay = pollDelay(response)
@@ -385,13 +448,13 @@ function canonicalModel(model) {
   return model.split('/').filter(Boolean).at(-1) || model
 }
 
-function requestFor({ key, model, protocol }, item, images, count) {
-  const headers = new Headers({ Authorization: 'Bearer ' + key })
+function requestFor({ key, model, protocol }, item, images, language) {
+  const headers = new Headers({ Authorization: 'Bearer ' + key, 'Accept-Language': language })
   const modelHeader = canonicalModel(model)
   const edit = images.length > 0
-  const imagesPath = `/v1/images/${edit ? 'edits' : 'generations'}`
+  const imagesPath = `/images/${edit ? 'edits' : 'generations'}`
   const operation = edit ? 'edit' : 'generation'
-  const params = { model, prompt: item.prompt, n: count }
+  const params = { model, prompt: item.prompt, n: 1 }
   if (protocol === 'gemini-generate') {
     headers.set('x-goog-api-key', key)
     headers.set('Content-Type', 'application/json')
@@ -399,34 +462,33 @@ function requestFor({ key, model, protocol }, item, images, count) {
       inlineData: { mimeType: image.mimeType, data: image.data.toString('base64') },
     }))]
     return { headers, modelHeader, route: 'gemini', path: `/v1beta/models/${encodeURIComponent(modelHeader)}:generateContent`,
-      body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseModalities: ['IMAGE'], imageConfig: { aspectRatio: '1:1' } } }) }
+      body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseModalities: ['IMAGE'] } }) }
   }
   if (protocol === 'grok-chat') {
     headers.set('Content-Type', 'application/json')
     headers.set('Accept', 'text/event-stream')
-    return { headers, modelHeader, route: 'grok-chat', path: '/v1/chat/completions', body: JSON.stringify({
+    return { headers, modelHeader, route: 'grok-chat', path: '/chat/completions', body: JSON.stringify({
       model, messages: [{ role: 'user', content: item.prompt }], image_config: { size: 'auto' }, stream: true,
     }) }
   }
   if (protocol === 'grok-images') {
     headers.set('Content-Type', 'application/json')
     const references = images.map(image => ({ image_url: `data:${image.mimeType};base64,${image.data.toString('base64')}` }))
+    if (edit) params.image = references[0]
     if (references.length > 1) params.images = references
-    else if (edit) params.image = references[0]
     return { headers, modelHeader, route: `grok-${operation}`, path: imagesPath, body: JSON.stringify(params) }
   }
   if (/^gpt[-_. ]?image/i.test(modelHeader)) {
-    Object.assign(params, { size: '1024x1024', quality: 'high', output_format: 'png' })
+    Object.assign(params, { size: '1024x1024', quality: 'high', output_format: 'png', moderation: 'auto' })
   } else if (/^dall-e-[23]$/i.test(modelHeader)) {
-    Object.assign(params, { size: '1024x1024', response_format: 'b64_json' })
-    if (/^dall-e-3$/i.test(modelHeader)) params.quality = 'standard'
+    params.response_format = 'b64_json'
   }
   let body
   if (edit) {
     body = new FormData()
     for (const [name, value] of Object.entries(params)) body.set(name, String(value))
     for (const [i, image] of images.entries()) {
-      body.append('image[]', new Blob([image.data], { type: image.mimeType }), `image-${i}.${image.extension}`)
+      body.append('image[]', new Blob([image.data], { type: image.mimeType }), `input-${i}.${image.extension}`)
     }
   } else {
     headers.set('Content-Type', 'application/json')
@@ -443,9 +505,9 @@ function sseEvents(text) {
 }
 
 async function submit(transport, { headers, modelHeader, route, path, body }, signal) {
-  const { api, webOrigin, fetchImpl } = transport
+  const { api, webOrigin, fetchImpl, asyncEnabled, syncOnly } = transport
   const request = (url, timeout, init) => fetchImpl(url, {
-    ...init, cache: 'no-store', redirect: 'error',
+    method: 'GET', ...init, cache: 'no-store', redirect: 'error',
     signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
   })
   const post = async (url, timeout, headers) => {
@@ -455,32 +517,48 @@ async function submit(transport, { headers, modelHeader, route, path, body }, si
       throw imageError('IMAGE_SUBMISSION_UNKNOWN', '无法确认生图请求是否已受理', { stage: 'submit' })
     }
   }
-  if (transport.asyncEnabled) {
+  const rejected = (stage, response, details) => transient(response.status)
+    ? imageError('IMAGE_SUBMISSION_UNKNOWN', '无法确认生图请求是否已受理', { stage, httpStatus: response.status, ...details })
+    : gatewayError(stage, response.status, details)
+  if (asyncEnabled && !syncOnly.has(route)) {
     const asyncHeaders = new Headers(headers)
     asyncHeaders.set('X-Iagent-Image-Route', route)
     asyncHeaders.set('X-Iagent-Image-Model', modelHeader)
-    const response = await post(`${webOrigin}/site-api/image-tasks`, 60_000, asyncHeaders)
-    if (response.ok) {
+    const routes = route.startsWith('openai-') ? [path + '/async', '/site-api/image-tasks'] : ['/site-api/image-tasks']
+    for (const endpoint of routes) {
+      const response = await post(webOrigin + endpoint, 60_000, asyncHeaders)
+      if (!response.ok) {
+        const rejection = await rejectedResponse(response)
+        if (!unavailableRoute(response.status, rejection)) throw rejected('submit', response, rejection.details)
+        if (response.status === 409) break
+        continue
+      }
       const details = { stage: 'submit', httpStatus: response.status }
       const task = await payload(response).catch(error => {
         if (error.errorCode === 'IMAGE_TOO_LARGE') throw Object.assign(error, details)
         throw imageError('IMAGE_SUBMISSION_UNKNOWN', '无法读取已受理的生图任务', details)
       })
-      if (response.status !== 202 && (Array.isArray(task.data) || Array.isArray(task.candidates) || Array.isArray(task.events) || Array.isArray(task.choices))) {
-        return { value: task, httpStatus: response.status }
-      }
       const id = task.task_id ?? task.id
       if (typeof id === 'string' && taskId.test(id)) {
-        return pollTask(request, webOrigin, id, task, response, { Authorization: headers.get('authorization') }, signal)
+        const queryHeaders = new Headers({ Authorization: headers.get('authorization'), 'Accept-Language': headers.get('accept-language') })
+        return pollTask(request, webOrigin, id, task, response, queryHeaders, signal)
+      }
+      if (typeof task.image_url === 'string' || ['data', 'candidates', 'events', 'choices'].some(field => Array.isArray(task[field]))) {
+        return { value: task, httpStatus: response.status }
       }
       throw imageError('IMAGE_SUBMISSION_UNKNOWN', '生图服务未返回有效的任务标识', details)
     }
-    const rejected = await rejectedResponse(response)
-    if (!unavailableAsyncRoute(response.status, rejected)) throw gatewayError('submit', response.status, rejected.details)
-    transport.asyncEnabled = false
+    syncOnly.add(route)
   }
-  const response = await post(api + path, generationTimeout, headers)
-  if (!response.ok) throw gatewayError('upstream', response.status, (await rejectedResponse(response)).details)
+  let response = await post(api + path, generationTimeout, headers)
+  if (!response.ok) {
+    const rejection = await rejectedResponse(response)
+    if (path.startsWith('/v1beta/') || response.status === 409 || !unavailableRoute(response.status, rejection)) {
+      throw rejected('upstream', response, rejection.details)
+    }
+    response = await post(api + '/v1' + path, generationTimeout, headers)
+    if (!response.ok) throw rejected('upstream', response, (await rejectedResponse(response)).details)
+  }
   try {
     const value = route === 'grok-chat' && response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')
       ? { events: sseEvents(await responseText(response)) } : await payload(response)
@@ -499,13 +577,13 @@ async function configEnabled(origin, fetchImpl, signal) {
     catch (error) { throw Object.assign(error, { httpStatus: response.status }) }
   }
   const rejected = await rejectedResponse(response)
-  if (unavailableAsyncRoute(response.status, rejected)) return false
+  if (unavailableRoute(response.status, rejected)) return false
   throw gatewayError('submit', response.status, rejected.details, { authenticated: false })
 }
 
 function sourceImage(source) {
   if (typeof source !== 'string' || !source) return undefined
-  const data = /^data:image\/[a-z\d.+-]+;base64,/i.exec(source)
+  const data = /^data:image\/(?:png|jpeg|webp);base64,/i.exec(source)
   return data ? { b64_json: source.slice(data[0].length) } : { url: source }
 }
 
@@ -579,7 +657,7 @@ function responseImages({ value, taskId, httpStatus }, protocol) {
         if (output) outputs.push(output)
       }
     }
-    return outputs.length ? outputs : image ? [image] : []
+    if (outputs.length) return outputs
   }
   return Array.isArray(value.data) && value.data.length ? value.data : image ? [image] : []
 }
@@ -589,7 +667,7 @@ async function imageOutput(image, signal, download) {
   if (typeof image?.b64_json === 'string') {
     const data = image.b64_json
     if (data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw imageError('IMAGE_TOO_LARGE', '生成图片超过 16 MiB')
-    if (!/^[a-z0-9+/]+={0,2}$/i.test(data) || data.length % 4 === 1) {
+    if (data.length % 4 !== 0 || !/^[a-z0-9+/]+={0,2}$/i.test(data)) {
       throw imageError('IMAGE_INVALID_RESPONSE', '生图服务返回了无效的图片数据')
     }
     return { bytes: Buffer.from(data, 'base64') }
@@ -606,19 +684,22 @@ async function imageOutput(image, signal, download) {
 export async function generateImages(options, args) {
   const { items, model } = validateImageRequest(args)
   const {
-    piHome, chat, project, signal, selection, resolveCredentials, onAuthFailure, timeoutMs = generationTimeout,
-    fetchImpl = fetch, download = downloadGeneratedImage,
+    piHome, chat, project, signal, selection, resolveCredentials, onAuthFailure, timeoutMs,
+    language = Intl.DateTimeFormat().resolvedOptions().locale,
+    fetchImpl = fetch, download = (url, signal) => downloadGeneratedImage(url, signal, undefined, undefined, fetchImpl),
   } = options
   const api = options.api.replace(/\/+$/, '')
   const webOrigin = (options.webOrigin || api).replace(/\/+$/, '')
-  const configuredModel = selection?.model || DEFAULT_IMAGE_MODEL
+  const configuredModel = selection?.model || ''
   const modelId = model || configuredModel
-  const result = { kind: 'generated-images', modelId, groupId: selection?.groupId ?? null, results: [] }
-  const transport = { api, webOrigin, fetchImpl, asyncEnabled: false }
+  const operations = items.flatMap(item => Array(item.count).fill(item))
+  const result = { kind: 'generated-images', modelId: modelId || DEFAULT_IMAGE_MODEL,
+    groupId: selection?.groupId ?? null, results: new Array(operations.length) }
+  const transport = { api, webOrigin, fetchImpl, asyncEnabled: false, syncOnly: new Set() }
   let binding, directory, setupError, invalidated = false
   const clean = text => typeof text === 'string'
     ? (binding?.key ? text.replaceAll(binding.key, '[redacted]') : text).slice(0, 2048) : text
-  async function failed(index, error, stage, response) {
+  async function failed(index, error, stage, response, wireModel) {
     if (error.authFailure && !invalidated) {
       invalidated = true
       try { await onAuthFailure?.(error.httpStatus, binding) } catch {}
@@ -626,7 +707,7 @@ export async function generateImages(options, args) {
     const cancelled = signal.aborted || error.errorCode === 'IMAGE_TASK_CANCELLED'
     return {
       index, status: cancelled ? 'cancelled' : 'failed', stage: error.stage ?? stage,
-      groupId: result.groupId, model: modelId, taskId: error.taskId ?? response?.taskId,
+      groupId: result.groupId, model: wireModel, taskId: clean(error.taskId ?? response?.taskId),
       httpStatus: error.httpStatus ?? response?.httpStatus,
       upstreamCode: clean(error.upstreamCode), upstreamMessage: clean(error.upstreamMessage),
       errorCode: cancelled ? 'IMAGE_TASK_CANCELLED' : error.errorCode || 'IMAGE_REQUEST_FAILED',
@@ -636,13 +717,17 @@ export async function generateImages(options, args) {
   let setupStage = 'resolve'
   try {
     signal.throwIfAborted()
-    binding = await resolveCredentials(configuredModel, model)
-    if (!binding?.key || !Number.isSafeInteger(binding.groupId) || binding.groupId <= 0 ||
+    binding = await resolveCredentials(configuredModel, model, items.every(item => item.images.length > 0))
+    if (!binding?.key || typeof binding.model !== 'string' || !/^[\x21-\x7e]{1,200}$/.test(binding.model) ||
+        !Number.isSafeInteger(binding.groupId) || binding.groupId <= 0 ||
         !Number.isSafeInteger(binding.cacheVersion) || binding.cacheVersion <= 0 ||
-        binding.model !== modelId || selection?.groupId != null && binding.groupId !== selection.groupId || !protocols.has(binding.protocol)) {
+        (modelId && binding.model !== modelId) || (selection?.groupId != null && binding.groupId !== selection.groupId) ||
+        !protocols.has(binding.protocol)) {
       throw imageError('IMAGE_AUTH_FAILED', `当前会话没有可用的生图凭据，${selectImageModel}`)
     }
+    result.modelId = binding.model
     result.groupId = binding.groupId
+    signal.throwIfAborted()
     directory = await generatedDirectory(piHome, chat, true)
     setupStage = 'submit'
     transport.asyncEnabled = await configEnabled(webOrigin, fetchImpl, signal)
@@ -651,61 +736,69 @@ export async function generateImages(options, args) {
       setupStage === 'resolve' ? error.message : '无法读取异步生图配置', { httpStatus: error.httpStatus })
     setupError.stage ??= setupStage
   }
-  for (const item of items) {
-    let prepared, itemError = setupError
-    const modelName = canonicalModel(modelId)
-    const batch = binding?.protocol === 'openai-images' && !/^dall-e-3$/i.test(modelName) ? item.count : 1
-    if (!itemError && !signal.aborted) {
-      try {
-        const edit = item.images.length > 0
-        if (edit ? !binding.canEdit : !binding.canGenerate) {
-          throw imageError(edit ? 'IMAGE_EDIT_UNAVAILABLE' : 'IMAGE_GENERATION_UNAVAILABLE', edit
-            ? `当前模型不支持参考图编辑，${selectImageModel}` : '当前模型仅支持参考图编辑，请提供参考图')
-        }
-        if (binding.protocol === 'grok-images' && item.images.length > 3) {
-          throw imageError('IMAGE_INVALID_REQUEST', 'Grok 图片编辑最多支持 3 张参考图')
-        }
-        const images = await readReferences({ piHome, chat, project }, item.images)
-        prepared = requestFor(binding, item, images, batch)
-      } catch (error) { itemError = error }
+  async function prepare(item, wireModel) {
+    const edit = item.images.length > 0
+    if (edit ? !binding.canEdit && wireModel === binding.model : !binding.canGenerate) {
+      throw imageError(edit ? 'IMAGE_EDIT_UNAVAILABLE' : 'IMAGE_GENERATION_UNAVAILABLE', edit
+        ? `当前模型不支持参考图编辑，${selectImageModel}` : '当前模型仅支持参考图编辑，请提供参考图')
     }
-    for (let start = 0; start < item.count; start += batch) {
-      let response, images, requestError = itemError
+    if (binding.protocol === 'grok-images' && item.images.length > 3) {
+      throw imageError('IMAGE_INVALID_REQUEST', 'Grok 图片编辑最多支持 3 张参考图')
+    }
+    const images = await readReferences({ piHome, chat, project }, item.images)
+    return requestFor({ ...binding, model: wireModel }, item, images, language)
+  }
+  let next = 0
+  let lastItem, prepared
+  const worker = async () => {
+    while (next < operations.length) {
+      const index = next++
+      const item = operations[index]
+      const editModel = item.images.length && binding?.protocol === 'grok-images' ? binding.editModel : undefined
+      const wireModel = editModel || result.modelId
+      let response, deadline
       let stage = 'resolve'
-      if (!requestError && !signal.aborted) {
-        const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-        try {
-          stage = 'submit'
-          response = await submit(transport, prepared, deadline)
-          stage = 'upstream'
-          images = responseImages(response, binding.protocol)
-        } catch (error) { requestError = error }
-      }
-      for (let offset = 0; offset < batch; offset++) {
-        const index = result.results.length
-        let outputStage = stage
-        try {
-          if (requestError) throw requestError
-          signal.throwIfAborted()
-          const source = images?.[offset]
-          if (source?.url && !source.b64_json) outputStage = 'download'
-          const { bytes, previewUrl } = await imageOutput(source, signal, download)
-          if (bytes.length > MAX_IMAGE_BYTES) throw imageError('IMAGE_TOO_LARGE', '生成图片超过 16 MiB')
-          const { mimeType, extension } = imageType(bytes)
-          const fileName = `generated-${randomUUID()}.${extension}`
-          const path = join(directory, fileName)
-          outputStage = 'download'
-          signal.throwIfAborted()
-          await writeFile(path, bytes, { mode: 0o600, flag: 'wx' }).catch(async error => {
-            if (error.code !== 'EEXIST') await rm(path, { force: true }).catch(() => {})
-            throw error
-          })
-          const output = { index, status: 'succeeded', path, fileName, mimeType, bytes: bytes.length }
-          if (previewUrl) output.previewUrl = previewUrl
-          result.results.push(output)
-        } catch (error) { result.results.push(await failed(index, error, outputStage, response)) }
+      try {
+        if (setupError) throw setupError
+        signal.throwIfAborted()
+        if (lastItem !== item && !invalidated) {
+          lastItem = item
+          prepared = prepare(item, wireModel)
+        }
+        const request = !invalidated && await prepared
+        if (invalidated) {
+          result.results[index] = { index, status: 'cancelled', stage, groupId: result.groupId, model: wireModel,
+            errorCode: 'IMAGE_AUTH_FAILED', error: '当前生图凭据不可用' }
+          continue
+        }
+        stage = 'submit'
+        const timeout = timeoutMs ?? (transport.asyncEnabled ? asyncGenerationTimeout : generationTimeout)
+        deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)])
+        response = await submit(transport, request, deadline)
+        stage = 'upstream'
+        const sources = responseImages(response, binding.protocol)
+        if (sources.length > 10) throw imageError('IMAGE_INVALID_RESPONSE', '生图服务返回了过多图片')
+        const source = sources[0]
+        if (source?.url && !source.b64_json) stage = 'download'
+        const { bytes, previewUrl } = await imageOutput(source, deadline, download)
+        const { mimeType, extension } = generatedImageType(bytes)
+        const fileName = `generated-${randomUUID()}.${extension}`
+        const path = join(directory, fileName)
+        stage = 'download'
+        deadline.throwIfAborted()
+        await writeFile(path, bytes, { mode: 0o600, flag: 'wx' }).catch(async error => {
+          if (error.code !== 'EEXIST') await rm(path, { force: true }).catch(() => {})
+          throw error
+        })
+        result.results[index] = { index, status: 'succeeded', path, fileName, mimeType, bytes: bytes.length,
+          ...(previewUrl ? { previewUrl } : {}) }
+      } catch (error) {
+        const problem = deadline?.aborted && !signal.aborted && !error.errorCode
+          ? imageError('IMAGE_TIMEOUT', '生图请求超时') : error
+        result.results[index] = await failed(index, problem, stage, response, wireModel)
       }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(imageConcurrency, operations.length) }, worker))
   return result
 }

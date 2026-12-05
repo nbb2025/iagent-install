@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { messageAttachments } from './message-attachments.mjs'
 import { createSessionManagement } from './session-management.mjs'
 import { createComputerUse } from './computer-use.mjs'
-import { generateImages, readGeneratedImage } from './image-generation.mjs'
+import { DEFAULT_IMAGE_MODEL, generateImages, readGeneratedImage } from './image-generation.mjs'
 
 if (process.platform !== 'win32') process.umask(0o077)
 const write = value => process.stdout.write(`${JSON.stringify(value)}\n`)
@@ -184,8 +184,9 @@ const bridge = createServer(async (req, res) => {
       const { user, sessionToken, group } = turn.request
       const value = await generateImages({
         api, webOrigin, piHome, chat: match[1], project: turn.request.project ? turn.request.workdir : '', signal, selection,
-        resolveCredentials: (model, overrideModel) => requestDevice({
-          tool: 'credentials.image.resolve', user, sessionToken, group, imageGroupId: selection.groupId, model, overrideModel,
+        resolveCredentials: (model, overrideModel, imageEdit) => requestDevice({
+          tool: 'credentials.image.resolve', user, sessionToken, group, imageGroupId: selection.groupId,
+          model: model || DEFAULT_IMAGE_MODEL, overrideModel, imageAutomatic: !model, imageEdit,
         }, signal),
         onAuthFailure: (_status, { groupId, cacheVersion }) => requestDevice({
           tool: 'credentials.image.invalidate', user, imageGroupId: groupId, cacheVersion,
