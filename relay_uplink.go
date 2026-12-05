@@ -34,7 +34,15 @@ type relayCandidate struct {
 	id, address string
 	rtt         time.Duration
 	client      *http.Client
+	cooling     bool
 }
+
+type relayCooldownState struct {
+	failures int
+	until    time.Time
+}
+
+const relayStableUptime = 15 * time.Second
 
 func (r agentRelayAddress) candidate() (relayCandidate, error) {
 	c := relayCandidate{id: r.ID}
@@ -139,12 +147,19 @@ func (a *agent) relayCandidates(ctx context.Context, previous string) ([]relayCa
 	}
 	wg.Wait()
 	close(probes)
-	healthy := make([]relayCandidate, 0, len(probes))
+	candidates := make([]relayCandidate, 0, len(probes))
+	now := time.Now()
+	a.mu.Lock()
 	for c := range probes {
-		healthy = append(healthy, c)
+		c.cooling = a.relayCooldown[c.id].until.After(now)
+		candidates = append(candidates, c)
 	}
-	sort.Slice(healthy, func(i, j int) bool {
-		x, y := healthy[i], healthy[j]
+	a.mu.Unlock()
+	sort.Slice(candidates, func(i, j int) bool {
+		x, y := candidates[i], candidates[j]
+		if x.cooling != y.cooling {
+			return !x.cooling
+		}
 		if (x.id == previous) != (y.id == previous) {
 			return y.id == previous
 		}
@@ -153,7 +168,26 @@ func (a *agent) relayCandidates(ctx context.Context, previous string) ([]relayCa
 		}
 		return x.rtt < y.rtt
 	})
-	return healthy, nil
+	return candidates, nil
+}
+
+func (a *agent) recordRelayOutcome(id string, connected, ended time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !connected.IsZero() && ended.Sub(connected) >= relayStableUptime {
+		delete(a.relayCooldown, id)
+		return
+	}
+	if a.ctx.Err() != nil {
+		return
+	}
+	if a.relayCooldown == nil {
+		a.relayCooldown = make(map[string]relayCooldownState)
+	}
+	state := a.relayCooldown[id]
+	state.failures++
+	state.until = ended.Add((30 * time.Second) << min(state.failures-1, 2))
+	a.relayCooldown[id] = state
 }
 
 func (a *agent) relayUplink(previous *string) error {
@@ -171,12 +205,13 @@ func (a *agent) relayUplink(previous *string) error {
 		if a.ctx.Err() != nil {
 			return a.ctx.Err()
 		}
-		ready := false
+		var connected time.Time
 		err = a.uplinkTo(c.address, c.client, func() {
-			ready = true
+			connected = time.Now()
 			*previous = c.id
 		})
-		if ready {
+		a.recordRelayOutcome(c.id, connected, time.Now())
+		if !connected.IsZero() {
 			return err
 		}
 		if err != nil {

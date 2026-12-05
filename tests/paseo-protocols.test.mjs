@@ -142,18 +142,24 @@ test('Paseo routes native Pi models across protocols and forks from timeline seq
   }
   await ready.promise
   const chat=randomUUID()
-  async function idle(target=chat) {
+  async function idle(target=chat, accepts=()=>true) {
+    let page
     for (let i=0;i<200;i++) {
-      const page=await rpc('history',{chat:target})
-      if (!page.busy) return page
+      page=await rpc('history',{chat:target})
+      if (!page.busy && accepts(page)) return page
       await sleep(75)
     }
-    throw new Error('Paseo timed out '+stderr)
+    throw new Error('Paseo timed out '+JSON.stringify(page?.messages.slice(-4))+' '+stderr)
   }
   const send = async (modelInfo,text,key='device-key') => {
     const turn=randomUUID()
     await rpc('send',{chat,turn,group:modelInfo.group_id,project:'',workdir:dir,key,model:modelInfo.id,modelInfo,text,rules:'[AGENTS.md] fixture rule'})
-    return {turn,page:await idle()}
+    const page=await idle(chat, ({messages})=>{
+      const prompt=messages.findLast(message=>message.role==='user' && message.text===text)
+      return prompt && messages.some(message=>message.role==='assistant' && message.seq>prompt.seq &&
+        message.source && message.source.status!=='streaming')
+    })
+    return {turn,page}
   }
   await rpc('run.set',{chat,run:{thinking:'high',expected:{thinking:'omit',modelKey:''}}})
   const deepseek={id:'deepseek-v4-pro',platform:'deepseek',group_id:4,group_name:'DeepSeek group'}

@@ -50,6 +50,7 @@ type agent struct {
 	owner                           int64
 	bindingUntil                    time.Time
 	link                            *socket
+	relayCooldown                   map[string]relayCooldownState
 	peers                           map[string]*peer
 }
 
@@ -352,6 +353,7 @@ type rpc struct {
 	Rows                 int                      `json:"rows"`
 	Cols                 int                      `json:"cols"`
 	Offset               int64                    `json:"offset"`
+	Limit                int                      `json:"limit,omitempty"`
 	ID                   string                   `json:"id"`
 	Op                   string                   `json:"op"`
 	Token                string                   `json:"token"`
@@ -1074,7 +1076,14 @@ func (p *peer) call(q rpc, route string) (any, error) {
 		if a.engine != "paseo" {
 			return nil, errors.New("请先升级 iAgent 设备端")
 		}
-		return a.pi.call(p.ctx, q.Op, map[string]any{"chat": q.Chat, "path": q.Path, "capabilities": q.Capabilities})
+		args := map[string]any{"chat": q.Chat, "path": q.Path, "capabilities": q.Capabilities}
+		if q.Op == "chat.generatedImage" && (q.Offset != 0 || q.Limit != 0) {
+			args["offset"] = q.Offset
+			if q.Limit != 0 {
+				args["limit"] = q.Limit
+			}
+		}
+		return a.pi.call(p.ctx, q.Op, args)
 	case "chat.attachment":
 		return a.pi.call(p.ctx, q.Op, map[string]any{"chat": q.Chat, "turn": q.Turn, "index": q.Offset})
 	case "choose", "send", "goal.resume", "plan.execute", "session.compact", "session.deliver":

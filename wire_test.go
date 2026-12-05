@@ -30,6 +30,11 @@ func TestOversizedRelayReplyKeepsBothPeersConnected(t *testing.T) {
 import { createInterface } from 'node:readline';
 createInterface({ input: process.stdin }).on('line', line => {
   const q = JSON.parse(line);
+  if (q.op === 'chat.generatedImage' && (q.offset !== undefined || q.limit !== undefined)) {
+    const { chat, path, offset, limit } = q;
+    send({ id: q.id, value: { chat, path, offset, limit } });
+    return;
+  }
   const value = q.op === 'chat.generatedImage'
     ? { name: 'generated-a.png', data: 'x'.repeat(Math.ceil((16 << 20) / 3) * 4) }
     : 'x'.repeat(13 << 20);
@@ -154,6 +159,21 @@ createInterface({ input: process.stdin }).on('line', line => {
 	data, _ := value["data"].(string)
 	if image.Error != "" || len(data) != ((16<<20)+2)/3*4 {
 		t.Fatalf("maximum generated image failed over relay: error=%q value=%T", image.Error, image.Value)
+	}
+	for _, tc := range []struct {
+		offset int64
+		limit  int
+		want   any
+	}{
+		{offset: 0, limit: 512 << 10, want: float64(512 << 10)},
+		{offset: 512 << 10},
+	} {
+		chunk := first(rpc{Op: "chat.generatedImage", Chat: "chat-fixture", Path: "generated-a.png", Offset: tc.offset, Limit: tc.limit})
+		args, _ := chunk.Value.(map[string]any)
+		if chunk.Error != "" || args["chat"] != "chat-fixture" || args["path"] != "generated-a.png" ||
+			args["offset"] != float64(tc.offset) || args["limit"] != tc.want {
+			t.Fatalf("image chunk offset %d limit %d: error=%q value=%T, args=%v", tc.offset, tc.limit, chunk.Error, chunk.Value, args)
+		}
 	}
 	for _, call := range []func(rpc) reply{second, first} {
 		if ping := call(rpc{Op: "diagnostics.ping"}); ping.Error != "" || ping.Value == nil {

@@ -210,7 +210,7 @@ renameSync(join(out, 'sha256.txt.tmp'), join(out, 'sha256.txt'))
 writeFileSync(join(out, 'release.json.tmp'), JSON.stringify({ version, notes }) + '\n')
 renameSync(join(out, 'release.json.tmp'), join(out, 'release.json'))
 // The agents embed these scripts. Keep standalone copies alongside the downloads.
-for (const file of ['install.sh', 'install.ps1']) {
+for (const file of ['install.sh', 'install.ps1', 'relay-update.sh']) {
   copyFileSync(join('install', file), join(out, file + '.tmp'))
   renameSync(join(out, file + '.tmp'), join(out, file))
 }

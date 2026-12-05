@@ -89,6 +89,7 @@ func TestInstallServesReleaseMetadataAndScripts(t *testing.T) {
 		"release.json": release, "install.sh": installer, "install.ps1": installerWindows,
 		"uninstall.sh": uninstaller, "uninstall.ps1": uninstallerWindows,
 		"relay-install.sh": relayInstaller, "relay-uninstall.sh": relayUninstaller,
+		"relay-update.sh": relayUpdater,
 	} {
 		res := httptest.NewRecorder()
 		handler.ServeHTTP(res, httptest.NewRequest("GET", "/install/"+file, nil))

@@ -36,6 +36,9 @@ var relayInstaller string
 //go:embed install/relay-uninstall.sh
 var relayUninstaller string
 
+//go:embed install/relay-update.sh
+var relayUpdater string
+
 type deviceInfo struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
@@ -132,6 +135,7 @@ func (h *hub) handler() http.Handler {
 	serveScript("/update.ps1", h.updateScriptWindows())
 	serveScript("/install/relay-install.sh", relayInstaller)
 	serveScript("/install/relay-uninstall.sh", relayUninstaller)
+	serveScript("/install/relay-update.sh", relayUpdater)
 	mux.HandleFunc("GET /install/{file}", func(w http.ResponseWriter, r *http.Request) {
 		file := r.PathValue("file")
 		switch file {

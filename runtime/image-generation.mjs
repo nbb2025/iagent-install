@@ -11,6 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 const MiB = 1024 * 1024
 export const MAX_IMAGE_BYTES = 16 * MiB
 export const DEFAULT_IMAGE_MODEL = 'gpt-image-1'
+const maxImageChunkBytes = 512 * 1024
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const generatedName = /^generated-(?:shot-)?[a-f0-9-]+\.(png|jpe?g|webp)$/i
 const taskId = /^[a-zA-Z0-9_-]{1,128}$/
@@ -78,22 +79,33 @@ async function sessionDirectory(piHome, storage, chat, create = false) {
 
 export const generatedDirectory = (piHome, chat, create) => sessionDirectory(piHome, 'generated', chat, create)
 
-async function boundedFile(path, limit) {
+async function withImageFile(path, limit, read) {
   const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0))
   try {
     const stat = await file.stat()
     if (!stat.isFile()) throw imageError('IMAGE_INVALID_PATH', '图片路径须指向普通文件')
     if (stat.size > limit) throw imageError('IMAGE_TOO_LARGE', '图片数据超出大小限制')
-    const buffer = Buffer.allocUnsafe(stat.size + 1)
-    let bytesRead = 0
-    while (bytesRead < buffer.length) {
-      const chunk = await file.read(buffer, bytesRead, buffer.length - bytesRead)
-      if (!chunk.bytesRead) break
-      bytesRead += chunk.bytesRead
-    }
-    if (bytesRead !== stat.size) throw imageError('IMAGE_INVALID_PATH', '读取时图片文件已变更')
-    return buffer.subarray(0, bytesRead)
+    return await read(file, stat.size)
   } finally { await file.close() }
+}
+
+async function readFileBytes(file, start, length) {
+  const buffer = Buffer.allocUnsafe(length)
+  let size = 0
+  while (size < length) {
+    const { bytesRead } = await file.read(buffer, size, length - size, start + size)
+    if (!bytesRead) break
+    size += bytesRead
+  }
+  return buffer.subarray(0, size)
+}
+
+async function boundedFile(path, limit) {
+  return withImageFile(path, limit, async (file, size) => {
+    const data = await readFileBytes(file, 0, size + 1)
+    if (data.length !== size) throw imageError('IMAGE_INVALID_PATH', '读取时图片文件已变更')
+    return data
+  })
 }
 
 export function imageType(bytes) {
@@ -107,18 +119,43 @@ export function imageType(bytes) {
   throw imageError('IMAGE_INVALID_FORMAT', '图片格式须为 PNG、JPEG 或 WebP')
 }
 
-export async function generatedImageBytes(piHome, chat, name) {
+async function generatedImagePath(piHome, chat, name) {
   if (typeof name !== 'string' || !generatedName.test(name)) throw imageError('IMAGE_INVALID_PATH', '生成图片文件名无效')
   const directory = await generatedDirectory(piHome, chat)
   const path = join(directory, name)
   if (await realpath(path) !== path) throw imageError('IMAGE_INVALID_PATH', '生成图片路径无效')
-  const data = await boundedFile(path, MAX_IMAGE_BYTES)
+  return path
+}
+
+export async function generatedImageBytes(piHome, chat, name) {
+  const data = await boundedFile(await generatedImagePath(piHome, chat, name), MAX_IMAGE_BYTES)
   return { mimeType: imageType(data).mimeType, data }
 }
 
-export async function readGeneratedImage(piHome, chat, name) {
-  const { mimeType, data } = await generatedImageBytes(piHome, chat, name)
-  return { name, mimeType, bytes: data.length, data: data.toString('base64') }
+export async function readGeneratedImage(piHome, chat, name, options) {
+  if (options?.limit === undefined && options?.offset === undefined) {
+    const { mimeType, data } = await generatedImageBytes(piHome, chat, name)
+    return { name, mimeType, bytes: data.length, data: data.toString('base64') }
+  }
+  const { offset = 0 } = options
+  if (!Number.isInteger(offset) || offset < 0 || offset > MAX_IMAGE_BYTES) {
+    throw imageError('IMAGE_INVALID_OFFSET', '图片分片偏移超出范围')
+  }
+  const limit = Number.isFinite(options.limit)
+    ? Math.min(maxImageChunkBytes, Math.max(1, Math.trunc(options.limit)))
+    : maxImageChunkBytes
+  return withImageFile(await generatedImagePath(piHome, chat, name), MAX_IMAGE_BYTES, async (file, bytes) => {
+    const headerLength = Math.min(12, bytes)
+    if (offset > bytes) throw imageError('IMAGE_INVALID_OFFSET', '图片分片偏移超出范围')
+    const header = await readFileBytes(file, 0, headerLength)
+    const chunkBytes = Math.min(limit, bytes - offset)
+    const slice = await readFileBytes(file, offset, chunkBytes)
+    if (header.length !== headerLength || slice.length !== chunkBytes || (await file.stat()).size !== bytes) {
+      throw imageError('IMAGE_INVALID_PATH', '读取时图片文件已变更')
+    }
+    return { name, mimeType: imageType(header).mimeType, bytes, offset, chunkBytes,
+      eof: offset + chunkBytes >= bytes, data: slice.toString('base64') }
+  })
 }
 
 async function readReferences({ piHome, chat, project }, files) {
@@ -349,16 +386,21 @@ async function configEnabled(origin, fetchImpl, signal) {
   throw statusError(response.status)
 }
 
-async function outputBytes(image, signal, download) {
+async function imageOutput(image, signal, download) {
   if (typeof image?.b64_json === 'string') {
     const data = image.b64_json
     if (data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) throw imageError('IMAGE_TOO_LARGE', '生成图片超过 16 MiB')
     if (!/^[a-z0-9+/]+={0,2}$/i.test(data) || data.length % 4 === 1) {
       throw imageError('IMAGE_INVALID_RESPONSE', '生图服务返回了无效的图片数据')
     }
-    return Buffer.from(data, 'base64')
+    return { bytes: Buffer.from(data, 'base64') }
   }
-  if (typeof image?.url === 'string') return download(image.url, signal)
+  if (typeof image?.url === 'string') {
+    const bytes = await download(image.url, signal)
+    const url = image.url.length <= 2048 ? URL.parse(image.url) : null
+    const previewUrl = url?.protocol === 'https:' && !url.username && !url.password ? image.url : undefined
+    return { bytes, previewUrl }
+  }
   throw imageError('IMAGE_INVALID_RESPONSE', '生图服务没有返回预期的图片')
 }
 
@@ -405,7 +447,7 @@ export async function generateImages(options, args) {
       try {
         signal.throwIfAborted()
         if (requestError) throw requestError
-        const bytes = await outputBytes(data?.[i], signal, download)
+        const { bytes, previewUrl } = await imageOutput(data?.[i], signal, download)
         if (bytes.length > MAX_IMAGE_BYTES) throw imageError('IMAGE_TOO_LARGE', '生成图片超过 16 MiB')
         const { mimeType, extension } = imageType(bytes)
         const fileName = `generated-${randomUUID()}.${extension}`
@@ -415,7 +457,9 @@ export async function generateImages(options, args) {
           if (error.code !== 'EEXIST') await rm(path, { force: true }).catch(() => {})
           throw error
         })
-        result.results.push({ index, status: 'succeeded', path, fileName, mimeType, bytes: bytes.length })
+        const output = { index, status: 'succeeded', path, fileName, mimeType, bytes: bytes.length }
+        if (previewUrl) output.previewUrl = previewUrl
+        result.results.push(output)
       } catch (error) { result.results.push(failed(index, error)) }
     }
   }

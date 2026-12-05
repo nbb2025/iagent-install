@@ -574,7 +574,7 @@ input.on('line', async line => {
     else if (q.op === 'list') value = await list()
     else {
       if (!uuid.test(q.chat)) throw new Error('会话标识无效')
-      if (q.op === 'chat.generatedImage') value = await readGeneratedImage(piHome, q.chat, q.path)
+      if (q.op === 'chat.generatedImage') value = await readGeneratedImage(piHome, q.chat, q.path, { offset: q.offset, limit: q.limit })
       else if (q.op === 'chat.attachment') value = uploads.get(q.chat, q.turn, q.index)
       else if (q.op === 'run.get') value=settings.get(q.chat)
       else if (q.op === 'run.set' || q.op === 'model.choose') {

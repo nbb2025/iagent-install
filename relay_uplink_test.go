@@ -56,13 +56,11 @@ func TestAgentRelaySelectionChecksPinLatencyAndFailover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &agent{web: control.URL, webClient: client}
-	for _, tc := range []struct{ previous, wantFirst, wantSecond string }{
-		{"", "near", "far"},
-		{"near", "far", "near"},
-	} {
+	a := &agent{ctx: t.Context(), web: control.URL, webClient: client}
+	assertOrder := func(previous, wantFirst, wantSecond string) {
+		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-		got, err := a.relayCandidates(ctx, tc.previous)
+		got, err := a.relayCandidates(ctx, previous)
 		cancel()
 		for _, c := range got {
 			c.client.CloseIdleConnections()
@@ -70,8 +68,49 @@ func TestAgentRelaySelectionChecksPinLatencyAndFailover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != 2 || got[0].id != tc.wantFirst || got[1].id != tc.wantSecond {
-			t.Fatalf("previous %q: got %+v, want %s then %s", tc.previous, got, tc.wantFirst, tc.wantSecond)
+		if len(got) != 2 || got[0].id != wantFirst || got[1].id != wantSecond {
+			t.Fatalf("previous %q: got %+v, want %s then %s", previous, got, wantFirst, wantSecond)
 		}
+	}
+	assertOrder("", "near", "far")
+	assertOrder("near", "far", "near")
+
+	a.recordRelayOutcome(fast.ID, time.Time{}, time.Now())
+	assertOrder("far", "far", "near")
+	a.recordRelayOutcome(slow.ID, time.Time{}, time.Now())
+	assertOrder("far", "near", "far")
+
+	a.mu.Lock()
+	near := a.relayCooldown[fast.ID]
+	near.until = time.Now().Add(-time.Second)
+	a.relayCooldown[fast.ID] = near
+	a.mu.Unlock()
+	assertOrder("near", "near", "far")
+}
+
+func TestRelayCooldownBackoffAndStableReset(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	a := &agent{ctx: ctx}
+	const id = "relay"
+	now := time.Now()
+	var connected time.Time
+	for i, delay := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 2 * time.Minute} {
+		a.recordRelayOutcome(id, connected, now)
+		if got := a.relayCooldown[id]; got.failures != i+1 || !got.until.Equal(now.Add(delay)) {
+			t.Fatalf("failure %d: got %+v, want cooldown %v", i+1, got, delay)
+		}
+		now = now.Add(delay)
+		connected = now.Add(-time.Second)
+	}
+	a.recordRelayOutcome(id, now.Add(-relayStableUptime), now)
+	if _, exists := a.relayCooldown[id]; exists {
+		t.Fatal("a stable connection must clear prior Relay failures")
+	}
+	a.recordRelayOutcome(id, time.Time{}, now)
+	cancel()
+	a.recordRelayOutcome(id, connected, now)
+	if got := a.relayCooldown[id]; got.failures != 1 || !got.until.Equal(now.Add(30*time.Second)) {
+		t.Fatalf("cancellation changed the cooldown after reset: %+v", got)
 	}
 }

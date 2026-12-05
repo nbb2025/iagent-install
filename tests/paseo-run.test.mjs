@@ -335,7 +335,14 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   assert.ok(generatedPage.messages.some(message => message.tool === 'generate_images' &&
     message.text.includes(preparedImage.fileName)), JSON.stringify(generatedPage.messages.slice(-3)))
   assert.ok(!imageOutput.includes(pixel))
-  assert.equal((await rpc('chat.generatedImage', { chat: imageChat, path: preparedImage.fileName })).data, pixel)
+  const imageArgs = { chat: imageChat, path: preparedImage.fileName }
+  assert.deepEqual(await rpc('chat.generatedImage', imageArgs), {
+    name: preparedImage.fileName, mimeType: 'image/png', bytes: preparedImage.bytes, data: pixel,
+  })
+  assert.deepEqual(await rpc('chat.generatedImage', { ...imageArgs, offset: 0, limit: 512 * 1024 }), {
+    name: preparedImage.fileName, mimeType: 'image/png', bytes: preparedImage.bytes, offset: 0,
+    chunkBytes: preparedImage.bytes, eof: true, data: pixel,
+  })
   await assert.rejects(rpc('chat.generatedImage', { chat: imageChat, path: '../' + preparedImage.fileName }), /文件名无效/)
   await rpc('run.set', { chat: imageChat, run: { mode: 'plan', expected: { mode: 'agent' } } })
   await send(false, { chat: imageChat, text: 'GENERATED_IMAGE_FIXTURE' })

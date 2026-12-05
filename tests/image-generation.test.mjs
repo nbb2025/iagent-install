@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import {
-  downloadGeneratedImage, generateImages, imageType, MAX_IMAGE_BYTES,
+  downloadGeneratedImage, generateImages, generatedDirectory, imageType, MAX_IMAGE_BYTES,
   readGeneratedImage, validateImageRequest,
 } from '../runtime/image-generation.mjs'
 import { messageAttachments } from '../runtime/message-attachments.mjs'
@@ -124,6 +124,78 @@ test('reference and result reads reject traversal, foreign session data and size
   assert.equal((await readGeneratedImage(options.piHome, options.chat, 'generated-shot-abc.png')).bytes, MAX_IMAGE_BYTES)
   await truncate(shot, MAX_IMAGE_BYTES + 1)
   await assert.rejects(readGeneratedImage(options.piHome, options.chat, 'generated-shot-abc.png'), { errorCode: 'IMAGE_TOO_LARGE' })
+  await assert.rejects(readGeneratedImage(options.piHome, options.chat, 'generated-shot-abc.png', { limit: 1 }), { errorCode: 'IMAGE_TOO_LARGE' })
+})
+
+test('generated image chunks are capped at 512 KiB with total size, offset and EOF', async t => {
+  const { piHome, chat } = await fixture(t)
+  const dir = await generatedDirectory(piHome, chat, true)
+  const name = 'generated-abc.png'
+  const maxChunk = 512 * 1024
+  const image = Buffer.alloc(maxChunk + 3, 0xab)
+  png.copy(image)
+  image.fill(0xcd, maxChunk)
+  await writeFile(join(dir, name), image)
+
+  const parts = []
+  for (const [options, offset, chunkBytes, eof] of [
+    [{ limit: maxChunk }, 0, maxChunk, false],
+    [{ offset: maxChunk }, maxChunk, 3, true],
+    [{ offset: image.length, limit: maxChunk }, image.length, 0, true],
+    [{ offset: 1, limit: 0 }, 1, 1, false],
+    [{ offset: 0, limit: maxChunk + 1 }, 0, maxChunk, false],
+    [{ offset: 0 }, 0, maxChunk, false],
+  ]) {
+    const { data, ...metadata } = await readGeneratedImage(piHome, chat, name, options)
+    assert.deepEqual(metadata, { name, mimeType: 'image/png', bytes: image.length, offset, chunkBytes, eof })
+    const decoded = Buffer.from(data, 'base64')
+    assert.ok(decoded.equals(image.subarray(offset, offset + chunkBytes)))
+    parts.push(decoded)
+  }
+  assert.ok(Buffer.concat(parts.slice(0, 2)).equals(image))
+  for (const offset of [-1, 1.5, '1', null, image.length + 1, MAX_IMAGE_BYTES + 1]) {
+    await assert.rejects(readGeneratedImage(piHome, chat, name, { offset }), { errorCode: 'IMAGE_INVALID_OFFSET' })
+  }
+  await writeFile(join(dir, name), 'not a PNG')
+  await assert.rejects(readGeneratedImage(piHome, chat, name, { offset: 8, limit: 1 }), { errorCode: 'IMAGE_INVALID_FORMAT' })
+})
+
+test('only successfully stored HTTPS downloads with safe preview URLs include previewUrl', async t => {
+  const signed = 'https://image.test/p.png?signature=example%2Bfixture'
+  const atLimit = signed.padEnd(2048, 'a')
+  const overLimit = atLimit + 'a'
+  const httpURL = 'http://image.test/p.png'
+  const unavailable = 'https://image.test/unavailable.png'
+  const response = [
+    { url: signed }, { url: atLimit }, { url: overLimit }, { url: httpURL },
+    { url: 'https://user:pass@image.test/p.png' }, { url: 'https://127.0.0.1/p.png' },
+    { url: unavailable }, { ...picture, url: 'https://image.test/unused.png' },
+  ]
+  const options = await fixture(t, async (_url, init) => init.method === 'POST' ? json({ data: response }) : json({}))
+  const downloaded = []
+  const download = (url, signal) => downloadGeneratedImage(url, signal, async () => [{ address: '8.8.8.8', family: 4 }],
+    (target, _options, receive) => {
+      downloaded.push(target.href)
+      const body = Readable.from([png])
+      Object.assign(body, { statusCode: target.href === unavailable ? 404 : 200, headers: {} })
+      queueMicrotask(() => receive(body))
+      return new EventEmitter()
+    })
+  const { results } = await generateImages({ ...options, download }, request({ count: response.length }))
+  assert.deepEqual(downloaded, [signed, atLimit, overLimit, httpURL, unavailable])
+  assert.deepEqual(results.map(item => item.errorCode), [
+    undefined, undefined, undefined, undefined, 'IMAGE_INVALID_URL', 'IMAGE_UNSAFE_URL', 'IMAGE_DOWNLOAD_FAILED', undefined,
+  ])
+  assert.deepEqual(results.flatMap(({ previewUrl }) => previewUrl ? [previewUrl] : []), [signed, atLimit])
+  for (const item of results) {
+    if (item.errorCode) {
+      assert.equal(item.status, 'failed')
+      assert.ok(!Object.hasOwn(item, 'previewUrl'))
+    } else {
+      assert.equal(item.status, 'succeeded')
+      assert.equal((await readGeneratedImage(options.piHome, options.chat, item.fileName)).data, picture.b64_json)
+    }
+  }
 })
 
 test('result download pins public DNS, refuses private answers and stops at redirects', async () => {

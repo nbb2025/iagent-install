@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -399,7 +399,6 @@ test('Linux takeover resolves the service owner by UID and stops its supervisor 
 
 test('Relay upgrade preserves enrollment and rolls back on restart failure; partial enrollment can be removed', { skip: windows }, async t => {
   const { createHash } = await import('node:crypto')
-  const { readFile, writeFile, stat } = await import('node:fs/promises')
   const home = await mkdtemp(join(tmpdir(), 'iagent-relay-install-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const state = join(home, 'state', '17881')
@@ -459,4 +458,107 @@ test('Relay upgrade preserves enrollment and rolls back on restart failure; part
   const missing = await run('sh', remove, { ...env, QA_LOAD: 'not-found' })
   assert.equal(missing.error, null, missing.output)
   await assert.rejects(stat(state), { code: 'ENOENT' })
+})
+
+test('standalone Relay update checks the artifact, restarts active units and preserves enrollment', { skip: windows }, async t => {
+  const { createHash } = await import('node:crypto')
+  const root = await mkdtemp(join(tmpdir(), 'iagent-relay-update-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const mockbin = join(root, 'mocks')
+  const binary = join(root, 'relay')
+  const state = join(root, 'state')
+  const config = join(root, 'config')
+  await Promise.all([mockbin, state, config].map(dir => mkdir(dir)))
+  const enrollment = new Map([
+    [join(state, 'relay.id'), 'existing-relay'], [join(state, 'relay.token'), 'fixture-token'],
+    [join(state, 'relay.pem'), 'fixture-tls'], [join(config, 'service'), 'https://control.example 17881'],
+  ])
+  await Promise.all([...enrollment].map(([file, data]) => writeFile(file, data)))
+  await writeFile(binary, 'previous')
+  const hash = createHash('sha256').update('verified').digest('hex')
+  await writeFile(join(root, 'sha256.txt'), hash + '  agent-linux-amd64\n' + hash + '  agent-linux-arm64\n')
+  const activeUnits = ['iagent-relay.service', 'iagent-relay@17881.service']
+  const mocks = {
+    id: 'echo 0', uname: 'if [ "$1" = -s ]; then echo Linux; else echo "${RELAY_UPDATE_ARCH:-x86_64}"; fi',
+    flock: ':', sleep: ':',
+    curl: `while [ "$#" -gt 0 ]; do case "$1" in -o) shift; dest=$1;; https://*) src=$1;; esac; shift; done
+printf '%s\n' "$src" >> "$RELAY_UPDATE_FIXTURE/urls"
+case "$src" in */sha256.txt) cp "$RELAY_UPDATE_FIXTURE/sha256.txt" "$dest";; *) cp "$RELAY_UPDATE_FIXTURE/download" "$dest";; esac`,
+    sha256sum: `read -r hash file
+node -e 'const [hash,file]=process.argv.slice(1); const data=require("node:fs").readFileSync(file); process.exitCode=+(require("node:crypto").createHash("sha256").update(data).digest("hex")!==hash)' "$hash" "$file"`,
+    systemctl: `case "$1" in
+      list-units) printf '%s loaded active running\n' ${activeUnits.join(' ')} iagent-relay-extra.service ;;
+      show) if [ "$2" = --property=MainPID ]; then
+        case "$4" in iagent-relay.service) echo 101 ;; iagent-relay@17881.service) echo 102 ;; esac
+      fi ;;
+      restart) printf 'restart %s\n' "$2" >> "$RELAY_UPDATE_FIXTURE/actions" ;;
+      is-active)
+        printf 'is-active %s\n' "$3" >> "$RELAY_UPDATE_FIXTURE/actions"
+        [ "$RELAY_UPDATE_INACTIVE_UNIT" != "$3" ] || [ "$(cat "$RELAY_UPDATE_FIXTURE/relay")" = previous ] ;;
+      *) exit 1 ;;
+    esac`,
+    readlink: `if [ "$1" = /proc/102/exe ] && [ "$RELAY_UPDATE_STALE" = 1 ]; then
+      printf '%s (deleted)\n' "$RELAY_UPDATE_FIXTURE/relay"
+    else
+      printf '%s\n' "$RELAY_UPDATE_FIXTURE/relay"
+    fi`,
+  }
+  for (const [name, body] of Object.entries(mocks)) {
+    await writeFile(join(mockbin, name), '#!/bin/sh\n' + body + '\n', { mode: 0o755 })
+  }
+  const script = join(root, 'relay-update.sh')
+  await writeFile(script, (await readFile(installer('relay-update.sh'), 'utf8'))
+    .replaceAll('/var/lib/iagent-relay', state)
+    .replaceAll('/etc/iagent-relay', config)
+    .replace('/usr/local/bin/iagent-relay', binary)
+    .replace('/run/lock/iagent-relay-install.lock', join(root, 'relay.lock')))
+  const env = { ...process.env, RELAY_UPDATE_FIXTURE: root, PATH: mockbin + delimiter + process.env.PATH,
+    IAGENT_INSTALL_SOURCE: '', IAGENT_CNB_BASE: '' }
+  delete env.IAGENT_RELAY_KEY
+  async function update(site, extraEnv) {
+    await writeFile(join(root, 'actions'), '')
+    await writeFile(join(root, 'urls'), '')
+    const result = await run('sh', site ? [script, site] : [script], { ...env, ...extraEnv })
+    const actions = (await readFile(join(root, 'actions'), 'utf8')).trim().split('\n').filter(Boolean)
+    const urls = (await readFile(join(root, 'urls'), 'utf8')).trim().split('\n')
+    return { ...result, actions, urls }
+  }
+  const staging = 'https://control.example'
+  const restarted = [...activeUnits.map(unit => 'restart ' + unit), ...activeUnits.map(unit => 'is-active ' + unit)]
+  await writeFile(join(root, 'download'), 'tampered')
+  const tampered = await update(staging)
+  assert.ok(tampered.error)
+  assert.match(tampered.output, /Checksum verification failed/)
+  assert.deepEqual(tampered.actions, [])
+  assert.equal(await readFile(binary, 'utf8'), 'previous')
+
+  await writeFile(join(root, 'download'), 'verified')
+  const upgraded = await update(staging)
+  assert.equal(upgraded.error, null, upgraded.output)
+  assert.deepEqual(upgraded.urls, [staging + '/site-api/coding/sha256.txt', staging + '/install/agent-linux-amd64'])
+  assert.deepEqual(upgraded.actions, restarted)
+  assert.equal(await readFile(binary, 'utf8'), 'verified')
+  assert.equal((await stat(binary)).mode & 0o777, 0o755)
+
+  const current = await update()
+  assert.equal(current.error, null, current.output)
+  assert.match(current.output, /already up to date/)
+  assert.deepEqual(current.actions, [])
+  assert.equal(current.urls[1], 'https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download/agent-linux-amd64')
+
+  const stale = await update(staging, { RELAY_UPDATE_STALE: '1', RELAY_UPDATE_ARCH: 'aarch64',
+    IAGENT_CNB_BASE: 'https://mirror.example/release/' })
+  assert.equal(stale.error, null, stale.output)
+  assert.deepEqual(stale.actions, restarted)
+  assert.equal(stale.urls[1], 'https://mirror.example/release/agent-linux-arm64')
+
+  await writeFile(binary, 'previous')
+  const inactive = await update(undefined, { RELAY_UPDATE_INACTIVE_UNIT: activeUnits[1],
+    IAGENT_INSTALL_SOURCE: 'site', IAGENT_CNB_BASE: 'https://mirror.example/release' })
+  assert.ok(inactive.error)
+  assert.match(inactive.output, /previous binary and active services were restored/)
+  assert.deepEqual(inactive.actions, [...restarted, ...restarted])
+  assert.equal(inactive.urls[1], 'https://ai.iagent.dev/install/agent-linux-amd64')
+  assert.equal(await readFile(binary, 'utf8'), 'previous')
+  for (const [file, data] of enrollment) assert.equal(await readFile(file, 'utf8'), data)
 })

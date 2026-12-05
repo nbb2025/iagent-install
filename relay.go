@@ -52,6 +52,9 @@ type relayNode struct {
 }
 
 func relayVersion() string {
+	if agentVersion != "" {
+		return agentVersion
+	}
 	if info, ok := debug.ReadBuildInfo(); ok {
 		if info.Main.Version != "(devel)" && info.Main.Version != "" {
 			return info.Main.Version
