@@ -6,7 +6,10 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { generatedDirectory, generatedImageBytes, DEFAULT_IMAGE_MODEL, validateImageModel } from './image-generation.mjs'
 
-const defaults = { computerUse: { enabled: false, actionBudget: 40, idleExpirySec: 900 }, imageGeneration: { model: '' } }
+const defaults = {
+  computerUse: { enabled: false, actionBudget: 40, idleExpirySec: 900 },
+  imageGeneration: { groupId: null, model: '', selectionVersion: 1 },
+}
 const backends = { darwin: 'macos-ax', windows: 'windows-uia' }
 const actions = new Set(['list_windows', 'bind_window', 'inspect', 'click', 'double_click', 'right_click', 'set_value', 'press_keys', 'scroll', 'select', 'screenshot'])
 const cooldownMs = 30_000
@@ -15,11 +18,11 @@ function computerError(errorCode, message) {
   return Object.assign(new Error(message), { errorCode })
 }
 
-function updateSettings(current, patch, supported) {
+function updateSettings(current, patch, supported, reading = false) {
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
   if (!object(patch) || Object.keys(patch).some(key => !Object.hasOwn(defaults, key))) throw new Error('设备能力配置无效')
   const computerUse = { ...current.computerUse }
-  const imageGeneration = { ...current.imageGeneration }
+  let imageGeneration = current.imageGeneration
   if (patch.computerUse !== undefined) {
     const value = patch.computerUse
     if (!object(value) || Object.keys(value).some(key => !Object.hasOwn(defaults.computerUse, key))) throw new Error('电脑操作配置无效')
@@ -36,8 +39,17 @@ function updateSettings(current, patch, supported) {
   }
   if (patch.imageGeneration !== undefined) {
     const value = patch.imageGeneration
-    if (!object(value) || Object.keys(value).some(key => key !== 'model')) throw new Error('生图配置无效')
-    if (value.model !== undefined) imageGeneration.model = validateImageModel(value.model)
+    if (!object(value) || Object.keys(value).some(key => key !== 'model' && key !== 'groupId' && !(reading && key === 'selectionVersion')) ||
+        Object.hasOwn(value, 'selectionVersion') && value.selectionVersion !== 1) throw new Error('生图配置无效')
+    if (Object.hasOwn(value, 'model') || Object.hasOwn(value, 'groupId')) {
+      const model = validateImageModel(value.model)
+      const groupId = value.groupId ?? null
+      if (groupId !== null && (!Number.isSafeInteger(groupId) || groupId <= 0 || !model) ||
+          groupId === null && model && Object.hasOwn(value, 'groupId') && !reading) {
+        throw new Error('生图分组和模型须同时选择')
+      }
+      imageGeneration = { groupId, model, selectionVersion: 1 }
+    }
   }
   return { computerUse, imageGeneration }
 }
@@ -116,7 +128,7 @@ export function createComputerUse(piHome, {
   let config = defaults
   try {
     const saved = JSON.parse(readFileSync(file, 'utf8'))
-    config = updateSettings(defaults, saved, true)
+    config = updateSettings(defaults, saved, true, true)
     if (!supported) config.computerUse.enabled = false
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
@@ -225,7 +237,7 @@ export function createComputerUse(piHome, {
   async function toolConfig() {
     const computerUseEnabled = enabled()
     const computerUse = computerUseEnabled && installed() && (await getCapabilities()).computerUse.enabled
-    return { computerUseEnabled, computerUse, imageModel: config.imageGeneration.model }
+    return { computerUseEnabled, computerUse, imageGeneration: { ...config.imageGeneration } }
   }
   async function executeTool(chat, args, signal) {
     const action = args?.action
@@ -287,7 +299,8 @@ export function createComputerUse(piHome, {
     }
   }
   return {
-    getCapabilities, setCapabilities, requestPermission, stop, executeTool, toolConfig, imageModel: () => config.imageGeneration.model,
+    getCapabilities, setCapabilities, requestPermission, stop, executeTool, toolConfig,
+    imageSelection: () => ({ ...config.imageGeneration }),
     async release(chat) {
       if (grant?.sessionId === chat) await revoke(false)
     },

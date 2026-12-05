@@ -222,26 +222,34 @@ type model struct {
 
 var nonChat = regexp.MustCompile(`(?i)(^|[^a-z0-9])(image|imagen[0-9]*|dall[-_. ]?e|nano[-_. ]?banana|embedding[a-z0-9]*|embed|moderation|transcrib[a-z]*|whisper|realtime|audio|music|lyria|sora[0-9]*|veo[0-9]*|seedance|video|tts|stt|rerank[a-z0-9]*|deep[-_. ]research)([^a-z0-9]|$)`)
 
-func (u *upstream) models(ctx context.Context, token string, withUserRates bool) ([]model, error) {
-	type group struct {
-		ID                     int64
-		Name, Platform, Status string
-		ClaudeOnly             bool     `json:"claude_code_only"`
-		Rate                   *float64 `json:"rate_multiplier"`
-		UserRate               *float64 `json:"user_rate_multiplier"`
-		MaxThinking            string   `json:"max_reasoning_effort"`
-	}
-	ctx, done := context.WithTimeout(ctx, 20*time.Second)
-	defer done()
-	type publicResult struct {
-		models []model
-		err    error
-	}
-	publicReady := make(chan publicResult, 1)
+type availableGroup struct {
+	ID                     int64
+	Name, Platform, Status string
+	ClaudeOnly             bool     `json:"claude_code_only"`
+	Rate                   *float64 `json:"rate_multiplier"`
+	UserRate               *float64 `json:"user_rate_multiplier"`
+	MaxThinking            string   `json:"max_reasoning_effort"`
+	AllowImageGeneration   *bool    `json:"allow_image_generation"`
+}
+
+type publicModelResult struct {
+	models []model
+	err    error
+}
+
+func (u *upstream) startPublicModels(ctx context.Context) <-chan publicModelResult {
+	ready := make(chan publicModelResult, 1)
 	go func() {
 		models, err := u.publicModels(ctx)
-		publicReady <- publicResult{models, err}
+		ready <- publicModelResult{models, err}
 	}()
+	return ready
+}
+
+func (u *upstream) models(ctx context.Context, token string, withUserRates bool) ([]model, error) {
+	ctx, done := context.WithTimeout(ctx, 20*time.Second)
+	defer done()
+	publicReady := u.startPublicModels(ctx)
 	var ratesReady chan map[int64]*float64
 	if withUserRates {
 		ratesReady = make(chan map[int64]*float64, 1)
@@ -262,11 +270,11 @@ func (u *upstream) models(ctx context.Context, token string, withUserRates bool)
 			ratesReady <- rates
 		}()
 	}
-	var groups []group
+	var groups []availableGroup
 	if err := u.data(ctx, "/api/v1/groups/available", token, nil, nil, &groups); err != nil {
 		return nil, err
 	}
-	permitted := map[int64]group{}
+	permitted := map[int64]availableGroup{}
 	for _, g := range groups {
 		if g.Status == "active" && !g.ClaudeOnly && !videoOnlyPlatform(g.Platform) {
 			permitted[g.ID] = g
@@ -344,6 +352,241 @@ func videoOnlyPlatform(platform string) bool {
 	}
 }
 
+const (
+	openAIImages       = "openai-images"
+	geminiGenerate     = "gemini-generate"
+	grokImages         = "grok-images"
+	grokChat           = "grok-chat"
+	imageSelectionHelp = "请在「工作台设置 → 设备能力」重新选择生图分组和模型"
+)
+
+var (
+	imageModelName  = regexp.MustCompile(`(?i)(gpt[-_. ]?image|dall[-_. ]?e|imagegen|imagen|image[-_ ]generation|image[-_ ]preview|flash[-_ ]image|pro[-_ ]image|nano[-_. ]?banana|stable[-_. ]?diffusion|midjourney|flux([-_. ]|$)|seedream|ideogram|qwen[-_. ]?image|grok[-_. ]?imagine)`)
+	videoModelName  = regexp.MustCompile(`(?i)(grok[-_. ]?imag(ine|en)[-_. ]?video|seedance|(^|[\s/])wan3[._-]0-video(-prime)?($|\s)|video[-_ ]generation|(^|[\s/_-])(sora|veo)([\s/_.-]|$))`)
+	imageModelID    = regexp.MustCompile(`^[!-~]{1,200}$`)
+	openAIImageName = regexp.MustCompile(`(?i)(gpt[-_. ]?image|dall[-_. ]?e)`)
+	geminiImageName = regexp.MustCompile(`(?i)(gemini|imagen|nano[-_. ]?banana)`)
+	grokImageName   = regexp.MustCompile(`(?i)grok[-_. ]?imagine`)
+	grokChatImageID = regexp.MustCompile(`^grok-imagine-1\.0(-fast)?$`)
+)
+
+type imageModel struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Protocol    string `json:"protocol"`
+	CanGenerate bool   `json:"canGenerate"`
+	CanEdit     bool   `json:"canEdit"`
+}
+
+type imageGroup struct {
+	ID       int64        `json:"id"`
+	Name     string       `json:"name"`
+	Platform string       `json:"platform"`
+	Models   []imageModel `json:"models"`
+}
+
+type imageCatalog struct {
+	Groups []imageGroup `json:"groups"`
+}
+
+func (a *agent) imageCatalog(ctx context.Context, account modelAccount) (imageCatalog, error) {
+	if account.user <= 0 || account.user != a.owner {
+		return imageCatalog{}, errors.New("此账号未绑定设备")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	publicReady := a.api.startPublicModels(ctx)
+	var groups []availableGroup
+	if err := a.api.data(ctx, "/api/v1/groups/available", account.token, nil, nil, &groups); err != nil {
+		return imageCatalog{}, err
+	}
+	catalog := imageCatalog{Groups: []imageGroup{}}
+	permitted := make(map[int64]availableGroup)
+	for _, group := range groups {
+		if group.ID > 0 && group.Status == "active" && !group.ClaudeOnly && !videoOnlyPlatform(group.Platform) {
+			permitted[group.ID] = group
+		}
+	}
+	if len(permitted) == 0 {
+		return catalog, nil
+	}
+	public := <-publicReady
+	if public.err != nil {
+		return imageCatalog{}, public.err
+	}
+	byGroup := make(map[int64][]imageModel)
+	seen := make(map[struct {
+		group int64
+		model string
+	}]int)
+	for _, entry := range public.models {
+		group, ok := permitted[entry.Group]
+		if !ok {
+			continue
+		}
+		item, ok := projectImageModel(group, entry)
+		if !ok {
+			continue
+		}
+		models := byGroup[group.ID]
+		key := struct {
+			group int64
+			model string
+		}{group.ID, item.ID}
+		if i, exists := seen[key]; exists {
+			prior := &models[i]
+			if prior.Protocol != item.Protocol || prior.CanEdit != item.CanEdit || prior.CanGenerate != item.CanGenerate {
+				prior.Protocol = ""
+			}
+			continue
+		}
+		seen[key] = len(models)
+		byGroup[group.ID] = append(models, item)
+	}
+	for _, group := range groups {
+		models := byGroup[group.ID]
+		valid := models[:0]
+		for _, item := range models {
+			if item.Protocol != "" {
+				valid = append(valid, item)
+			}
+		}
+		if len(valid) > 0 {
+			catalog.Groups = append(catalog.Groups, imageGroup{group.ID, group.Name, group.Platform, valid})
+		}
+	}
+	return catalog, nil
+}
+
+func normalizeImagePlatform(platform string) string {
+	switch platform = strings.ToLower(strings.TrimSpace(platform)); platform {
+	case "google", "antigravity":
+		return "gemini"
+	case "xai":
+		return "grok"
+	default:
+		return platform
+	}
+}
+
+func mixedImagePlatform(platform string) bool {
+	return platform == "" || platform == "composite" || platform == "mixed"
+}
+
+func compositeImagePlatform(entry model, name string) string {
+	var platform string
+	for _, candidate := range []string{entry.Platform, entry.ModelPlatform} {
+		candidate = normalizeImagePlatform(candidate)
+		if !mixedImagePlatform(candidate) {
+			if platform != "" && platform != candidate {
+				return ""
+			}
+			platform = candidate
+		}
+	}
+	for _, family := range []struct {
+		platform string
+		name     *regexp.Regexp
+	}{{"openai", openAIImageName}, {"gemini", geminiImageName}, {"grok", grokImageName}} {
+		if family.name.MatchString(name) {
+			if platform != "" && platform != family.platform {
+				return ""
+			}
+			platform = family.platform
+		}
+	}
+	return platform
+}
+
+func projectImageModel(group availableGroup, entry model) (imageModel, bool) {
+	label := strings.TrimSpace(entry.Name)
+	if label == "" {
+		label = entry.ID
+	}
+	name := entry.ID + " " + label
+	if !imageModelID.MatchString(entry.ID) || videoOnlyPlatform(entry.Platform) || videoOnlyPlatform(entry.ModelPlatform) ||
+		!imageModelName.MatchString(name) || videoModelName.MatchString(name) {
+		return imageModel{}, false
+	}
+	platform := normalizeImagePlatform(group.Platform)
+	if mixedImagePlatform(platform) {
+		platform = compositeImagePlatform(entry, name)
+	}
+	id := strings.TrimRight(entry.ID, "/")
+	id = strings.ToLower(id[strings.LastIndexByte(id, '/')+1:])
+	item := imageModel{ID: entry.ID, Name: label, CanGenerate: true, CanEdit: true}
+	switch platform {
+	case "openai":
+		item.Protocol = openAIImages
+		item.CanEdit = id != "dall-e-3"
+	case "gemini":
+		if strings.ContainsAny(id, ":?#\\") || id == "" {
+			return imageModel{}, false
+		}
+		item.Protocol = geminiGenerate
+	case "grok":
+		switch {
+		case grokChatImageID.MatchString(id):
+			item.Protocol, item.CanEdit = grokChat, false
+		case id == "grok-imagine-edit":
+			item.Protocol, item.CanGenerate = grokImages, false
+		default:
+			item.Protocol, item.CanEdit = grokImages, false
+		}
+	default:
+		return imageModel{}, false
+	}
+	// The Chat Completions route has its own admission rules. The native
+	// image routes and Gemini generateContent enforce this group switch.
+	if item.Protocol != grokChat && group.AllowImageGeneration != nil && !*group.AllowImageGeneration {
+		return imageModel{}, false
+	}
+	return item, true
+}
+
+func (group imageGroup) model(id string) (imageModel, bool) {
+	for _, model := range group.Models {
+		if model.ID == id {
+			return model, true
+		}
+	}
+	return imageModel{}, false
+}
+
+func (catalog imageCatalog) resolve(groupID, chatGroup int64, modelID, override string) (int64, imageModel, error) {
+	var selected imageGroup
+	var resolved imageModel
+	matches := 0
+	for _, group := range catalog.Groups {
+		if groupID != 0 && group.ID != groupID {
+			continue
+		}
+		if model, ok := group.model(modelID); ok {
+			selected, resolved = group, model
+			matches++
+			if group.ID == chatGroup {
+				matches = 1
+				break
+			}
+		}
+	}
+	switch {
+	case matches == 0 && groupID != 0:
+		return 0, imageModel{}, fmt.Errorf("当前账号的生图分组 %d 无法使用模型 %s，%s", groupID, modelID, imageSelectionHelp)
+	case matches == 0:
+		return 0, imageModel{}, fmt.Errorf("当前账号没有可用分组支持生图模型 %s，%s", modelID, imageSelectionHelp)
+	case matches > 1:
+		return 0, imageModel{}, fmt.Errorf("生图模型 %s 属于多个可用分组，%s", modelID, imageSelectionHelp)
+	}
+	if override != "" && override != modelID {
+		var ok bool
+		if resolved, ok = selected.model(override); !ok {
+			return 0, imageModel{}, fmt.Errorf("生图分组 %d 不支持模型 %s，%s", selected.ID, override, imageSelectionHelp)
+		}
+	}
+	return selected.ID, resolved, nil
+}
+
 type workspaceKey struct {
 	ID                int64 `json:"id"`
 	Name, Key, Status string
@@ -355,39 +598,59 @@ type workspaceKey struct {
 
 // Reuse the first-party workspace's chat key for this account and group.
 type keyLookup struct {
-	mu    sync.Mutex
-	value string
-	until time.Time
+	mu      sync.Mutex
+	value   string
+	version uint64
+	until   time.Time
 }
+
+type keyGrant struct {
+	Key          string `json:"key"`
+	CacheVersion uint64 `json:"cacheVersion"`
+}
+
 type accountGroup struct{ User, Group int64 }
+
+func (u *upstream) chatKey(ctx context.Context, token string, user, group int64) (string, error) {
+	grant, err := u.chatKeyGrant(ctx, token, user, group)
+	return grant.Key, err
+}
 
 // Coalesce lookups for one account and group; unrelated groups proceed independently.
 // Only the agent's memory holds plaintext keys. Revocation errors discard cached keys.
-func (u *upstream) chatKey(ctx context.Context, token string, user, group int64) (string, error) {
+func (u *upstream) chatKeyGrant(ctx context.Context, token string, user, group int64) (keyGrant, error) {
 	entry, _ := u.keyFlights.LoadOrStore(accountGroup{user, group}, &keyLookup{})
 	cache := entry.(*keyLookup)
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.value != "" && time.Now().Before(cache.until) {
-		return cache.value, nil
+		return keyGrant{Key: cache.value, CacheVersion: cache.version}, nil
 	}
 	key, err := u.lookupChatKey(ctx, token, user, group)
 	if err != nil {
 		cache.value = ""
-		return "", err
+		return keyGrant{}, err
 	}
 	cache.until = time.Now().Add(45 * time.Second)
 	if t, e := time.Parse(time.RFC3339, key.Expires); e == nil && t.Before(cache.until) {
 		cache.until = t
 	}
 	cache.value = key.Key
-	return key.Key, nil
+	cache.version++
+	return keyGrant{Key: cache.value, CacheVersion: cache.version}, nil
 }
+
 func (u *upstream) invalidateChatKey(user, group int64) {
+	u.invalidateChatKeyVersion(user, group, 0)
+}
+
+func (u *upstream) invalidateChatKeyVersion(user, group int64, version uint64) {
 	if e, ok := u.keyFlights.Load(accountGroup{user, group}); ok {
 		c := e.(*keyLookup)
 		c.mu.Lock()
-		c.value = ""
+		if version == 0 || c.version == version {
+			c.value = ""
+		}
 		c.mu.Unlock()
 	}
 }

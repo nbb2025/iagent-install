@@ -179,6 +179,21 @@ const bridge = createServer(async (req, res) => {
       changed()
       return reply(res, 200, { value })
     }
+    if (imageGeneration) {
+      const selection = capabilities.imageSelection()
+      const { user, sessionToken, group } = turn.request
+      const value = await generateImages({
+        api, webOrigin, piHome, chat: match[1], project: turn.request.project ? turn.request.workdir : '', signal, selection,
+        resolveCredentials: (model, overrideModel) => requestDevice({
+          tool: 'credentials.image.resolve', user, sessionToken, group, imageGroupId: selection.groupId, model, overrideModel,
+        }, signal),
+        onAuthFailure: (_status, { groupId, cacheVersion }) => requestDevice({
+          tool: 'credentials.image.invalidate', user, imageGroupId: groupId, cacheVersion,
+        }, signal),
+      }, body)
+      if (!res.destroyed) reply(res, 200, { value })
+      return
+    }
     const mark = (phase, at = Date.now()) => {
       if (turn[phase]) return
       turn[phase] = true
@@ -191,17 +206,8 @@ const bridge = createServer(async (req, res) => {
         turn.request.grantCheckedAt=Date.now()
       } catch (error) {
         if (turn.state.mode==='goal') settings.settle(turn.request.chat,'paused',error.message)
-        return reply(res,403,{error:webSearch || imageGeneration ? error.message : {message:error.message}})
+        return reply(res,403,{error:webSearch ? error.message : {message:error.message}})
       }
-    }
-    if (imageGeneration) {
-      const value = await generateImages({
-        api, webOrigin, piHome, chat: match[1], project: turn.request.project ? turn.request.workdir : '',
-        key: turn.request.key, signal, model: capabilities.imageModel(),
-        onAuthFailure: status => invalidateCredentials(turn.request, status),
-      }, body)
-      if (!res.destroyed) reply(res, 200, { value })
-      return
     }
     if (webSearch) {
       const value = await executeNativeWebSearch({ api, query: body?.query, key: turn.request.key, model: turn.state.model, signal })

@@ -118,14 +118,14 @@ function deviceTool(name, label, description, route, parameters) {
 }
 
 const generateImagesTool = deviceTool('generate_images', '生图',
-  'Generate or edit images using the device image model. Use local reference paths for edits and return generated files to the conversation.',
+  'Generate or edit images using the device image selection. Use local reference paths for edits and return generated files to the conversation.',
   'image_generate', Type.Object({
     items: Type.Array(Type.Object({
       prompt: Type.String({ minLength: 1, maxLength: 32000 }),
       count: Type.Optional(Type.Integer({ minimum: 1, maximum: 10 })),
       images: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), { maxItems: 4 })),
     }), { minItems: 1, maxItems: 10 }),
-    model: Type.Optional(Type.String({ maxLength: 200 })),
+    model: Type.Optional(Type.String({ maxLength: 200, description: 'Optional model ID supported by the selected image group.' })),
   }))
 
 const revision = Type.Integer({ minimum: 1, maximum: 4294967295 })

@@ -26,11 +26,45 @@ type proposal struct {
 	deadline   time.Time
 }
 type toolInput struct {
-	Model, SessionToken, Mode, Permission                                   string
-	User, Group                                                             int64
+	Model, OverrideModel, SessionToken, Mode, Permission                    string
+	User, Group, ImageGroupID                                               int64
+	CacheVersion                                                            uint64
 	ID, Chat, Project, Tool, Path, Text, Version, Old, Replacement, Command string
 	Options                                                                 []string
 	Offset, Limit                                                           int
+}
+
+type imageCredential struct {
+	keyGrant
+	GroupID     int64  `json:"groupId"`
+	Model       string `json:"model"`
+	Protocol    string `json:"protocol"`
+	CanGenerate bool   `json:"canGenerate"`
+	CanEdit     bool   `json:"canEdit"`
+}
+
+func (a *agent) resolveImageCredential(ctx context.Context, q toolInput) (imageCredential, error) {
+	user, err := a.api.who(ctx, q.SessionToken)
+	if err != nil || user.ID != a.owner || user.ID != q.User {
+		return imageCredential{}, errors.New("登录已失效，请重新连接设备")
+	}
+	if q.ImageGroupID < 0 || !imageModelID.MatchString(q.Model) || (q.OverrideModel != "" && !imageModelID.MatchString(q.OverrideModel)) {
+		return imageCredential{}, fmt.Errorf("生图分组或模型无效，%s", imageSelectionHelp)
+	}
+	account := modelAccount{user: user.ID, token: q.SessionToken}
+	catalog, err := a.imageCatalog(ctx, account)
+	if err != nil {
+		return imageCredential{}, err
+	}
+	group, model, err := catalog.resolve(q.ImageGroupID, q.Group, q.Model, q.OverrideModel)
+	if err != nil {
+		return imageCredential{}, err
+	}
+	key, err := a.api.chatKeyGrant(ctx, account.token, account.user, group)
+	if err != nil {
+		return imageCredential{}, err
+	}
+	return imageCredential{keyGrant: key, GroupID: group, Model: model.ID, Protocol: model.Protocol, CanGenerate: model.CanGenerate, CanEdit: model.CanEdit}, nil
 }
 
 func (a *agent) pendingCommands(chat string) []proposal {
@@ -64,6 +98,18 @@ func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem erro
 	}
 	if q.Tool == "credentials.invalidate" {
 		a.api.invalidateChatKey(q.User, q.Group)
+		return nil, nil
+	}
+	if q.Tool == "credentials.image.resolve" {
+		return a.resolveImageCredential(ctx, q)
+	}
+	if q.Tool == "credentials.image.invalidate" {
+		// The runtime holds this version from a resolved image credential.
+		// It stays scoped to that group even if the catalog grant was revoked.
+		if q.User <= 0 || q.User != a.owner || q.ImageGroupID <= 0 || q.CacheVersion == 0 {
+			return nil, errors.New("无效的生图凭据版本")
+		}
+		a.api.invalidateChatKeyVersion(q.User, q.ImageGroupID, q.CacheVersion)
 		return nil, nil
 	}
 	if q.Tool == "ask_user" {

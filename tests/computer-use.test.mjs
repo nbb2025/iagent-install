@@ -18,7 +18,7 @@ async function home(t) {
   return path
 }
 
-test('Linux reports unsupported, rejects enabling and persists image model and budgets', async t => {
+test('Linux reports unsupported, rejects enabling and persists the image selection and budgets', async t => {
   const piHome = await home(t)
   const runtime = createComputerUse(piHome, { platform: 'linux', binary: process.execPath })
   assert.deepEqual(await runtime.getCapabilities(), {
@@ -27,17 +27,42 @@ test('Linux reports unsupported, rejects enabling and persists image model and b
       permission: 'unsupported', capturePermission: 'unsupported', actionBudget: 40, idleExpirySec: 900,
       activeGrant: null, cooldownRemainingMs: 0, error: '',
     },
-    imageGeneration: { model: '', defaultModel: 'gpt-image-1' },
+    imageGeneration: { groupId: null, model: '', defaultModel: 'gpt-image-1', selectionVersion: 1 },
   })
   await assert.rejects(runtime.setCapabilities({ computerUse: { enabled: true } }), /Linux/)
   await assert.rejects(runtime.setCapabilities({ computerUse: { actionBudget: 201 } }), /1 至 200/)
   await assert.rejects(runtime.setCapabilities({ computerUse: { idleExpirySec: 29 } }), /30 至 3600/)
   assert.equal((await runtime.requestPermission()).computerUse.permission, 'unsupported')
-  await runtime.setCapabilities({ imageGeneration: { model: 'new-image-model' }, computerUse: { idleExpirySec: 600 } })
+  const selection = { groupId: 4, model: 'new-image-model' }
+  await runtime.setCapabilities({ imageGeneration: selection, computerUse: { idleExpirySec: 600 } })
   const reopened = createComputerUse(piHome, { platform: 'linux' })
-  assert.equal((await reopened.getCapabilities()).imageGeneration.model, 'new-image-model')
+  assert.deepEqual((await reopened.getCapabilities()).imageGeneration, { ...selection, defaultModel: 'gpt-image-1', selectionVersion: 1 })
   assert.equal((await reopened.getCapabilities()).computerUse.idleExpirySec, 600)
   assert.equal((await reopened.stop()).cooldownRemainingMs, 0)
+})
+
+test('legacy model settings load unbound and persist the versioned pair atomically', async t => {
+  const piHome = await home(t)
+  const file = join(piHome, 'device-capabilities.json')
+  await writeFile(file, JSON.stringify({ imageGeneration: { model: 'gpt-image-2.6-sunburst' } }))
+  const runtime = createComputerUse(piHome, { platform: 'linux' })
+  const legacy = { groupId: null, model: 'gpt-image-2.6-sunburst', selectionVersion: 1 }
+  assert.deepEqual(runtime.imageSelection(), legacy)
+  await runtime.setCapabilities({ computerUse: { actionBudget: 25 } })
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).imageGeneration, legacy)
+  assert.deepEqual(createComputerUse(piHome, { platform: 'linux' }).imageSelection(), legacy)
+
+  const bound = { groupId: 4, model: legacy.model }
+  await runtime.setCapabilities({ imageGeneration: bound })
+  const saved = await readFile(file, 'utf8')
+  assert.deepEqual(JSON.parse(saved).imageGeneration, { ...bound, selectionVersion: 1 })
+  for (const imageGeneration of [{ groupId: 4, model: '' }, { groupId: 1.5, model: bound.model },
+    { groupId: '4', model: bound.model }, { groupId: null, model: bound.model }, { groupId: 4 }]) {
+    await assert.rejects(runtime.setCapabilities({ imageGeneration }), /生图/)
+    assert.equal(await readFile(file, 'utf8'), saved)
+  }
+  await runtime.setCapabilities({ imageGeneration: { groupId: null, model: '' } })
+  assert.deepEqual(createComputerUse(piHome, { platform: 'linux' }).imageSelection(), { groupId: null, model: '', selectionVersion: 1 })
 })
 
 test('enable, native dispatch, screenshot, revoke, crash recovery and Stop cooldown', { skip: process.platform === 'win32' }, async t => {

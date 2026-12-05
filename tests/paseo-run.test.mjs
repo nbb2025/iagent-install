@@ -16,8 +16,10 @@ const declaredTools = request => [...(request.tools || []),
 test('Paseo uses per-chat Pi configuration and enforces a persistent goal request budget', {timeout: 120000}, async t => {
   const calls = []
   const searches = [], invalidations = [], generated = []
+  const chatAuthorizations = [], imageResolutions = [], imageInvalidations = []
   const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg=='
   let rejectSearch = false
+  let rejectImage = false
   let answer = '需要继续核对'
   let gate
   let denyGrant = false
@@ -33,6 +35,11 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
       const request = JSON.parse(body)
       if (req.url === '/v1/images/generations') {
         generated.push({ request, authorization: req.headers.authorization })
+        if (rejectImage) {
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { code: 'group_not_allowed', message: 'fixture image group denied' } }))
+          return
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ data: [{ b64_json: pixel }] }))
         return
@@ -53,6 +60,7 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
         return
       }
       calls.push(request)
+      chatAuthorizations.push(req.headers.authorization)
       if (gate) await gate.promise
       if (res.destroyed) return
       const n = calls.length
@@ -114,6 +122,16 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
       processHandle.stdin.write(JSON.stringify({op:'tool.result',id:msg.value.id,...(denyGrant ? {error:'已撤销该分组'} : {value:'test-only'})})+'\n')
     }
     if (msg.event === 'tool' && msg.value.tool === 'credentials.invalidate') invalidations.push(msg.value)
+    if (msg.event === 'tool' && msg.value.tool === 'credentials.image.resolve') {
+      imageResolutions.push(msg.value)
+      const value = { groupId: 4, model: msg.value.model, key: 'image-fixture-key', cacheVersion: 8,
+        protocol: 'openai-images', canGenerate: true, canEdit: true }
+      processHandle.stdin.write(JSON.stringify({ op: 'tool.result', id: msg.value.id, value }) + '\n')
+    }
+    if (msg.event === 'tool' && msg.value.tool === 'credentials.image.invalidate') {
+      imageInvalidations.push(msg.value)
+      processHandle.stdin.write(JSON.stringify({ op: 'tool.result', id: msg.value.id, value: null }) + '\n')
+    }
     const job = pending.get(msg.id)
     if (job) {pending.delete(msg.id); msg.error ? job.reject(new Error(msg.error)) : job.resolve(msg.value)}
   })
@@ -318,19 +336,27 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
   await lookup()
   assert.equal(searches.length, 2)
   assert.ok(!calls.at(-1).tools?.some(tool => tool.name === 'web_search'))
-  assert.equal((await rpc('capabilities.get')).imageGeneration.defaultModel, 'gpt-image-1')
-  await rpc('capabilities.set', { capabilities: { imageGeneration: { model: 'fixture-picture-model' } } })
+  assert.equal(imageResolutions.length, 0)
+  assert.deepEqual((await rpc('capabilities.get')).imageGeneration,
+    { defaultModel: 'gpt-image-1', groupId: null, model: '', selectionVersion: 1 })
+  const selection = { groupId: 4, model: 'gpt-image-2.6-sunburst' }
+  assert.deepEqual((await rpc('capabilities.set', { capabilities: { imageGeneration: selection } })).imageGeneration,
+    { ...selection, defaultModel: 'gpt-image-1', selectionVersion: 1 })
   await send(false, { chat: imageChat, text: 'GENERATED_IMAGE_FIXTURE', user: 7,
     sessionToken: 'test-session', grantCheckedAt: 1, key: 'stale-key' })
   const generatedPage = await idle(imageChat)
-  assert.deepEqual(generated, [{ request: { model: 'fixture-picture-model', prompt: 'A sample image', n: 1 },
-    authorization: 'Bearer test-only' }], JSON.stringify({
+  assert.deepEqual(generated, [{ request: { model: selection.model, prompt: 'A sample image', n: 1,
+    size: '1024x1024', quality: 'high', output_format: 'png' }, authorization: 'Bearer image-fixture-key' }], JSON.stringify({
     requests: calls.slice(-6).map(call => ({ model: call.model, tools: declaredTools(call).map(tool => tool.name),
       user: JSON.stringify(call.input?.findLast(m => m.role === 'user')?.content || '').slice(0, 140) })),
     messages: generatedPage.messages.slice(-3),
   }).slice(-5000) + errors)
   const imageOutput = calls.at(-1).input.findLast(message => message.type === 'function_call_output').output
   const preparedImage = JSON.parse(imageOutput).results[0]
+  assert.equal(imageResolutions.length, 1)
+  const { group, imageGroupId, user, sessionToken, model: imageModel, overrideModel } = imageResolutions[0]
+  assert.deepEqual([group, imageGroupId, user, sessionToken, imageModel, overrideModel], [2, 4, 7, 'test-session', selection.model, ''])
+  assert.equal(chatAuthorizations.at(-1), 'Bearer test-only')
   assert.equal(preparedImage.status, 'succeeded')
   assert.ok(generatedPage.messages.some(message => message.tool === 'generate_images' &&
     message.text.includes(preparedImage.fileName)), JSON.stringify(generatedPage.messages.slice(-3)))
@@ -344,10 +370,25 @@ test('Paseo uses per-chat Pi configuration and enforces a persistent goal reques
     chunkBytes: preparedImage.bytes, eof: true, data: pixel,
   })
   await assert.rejects(rpc('chat.generatedImage', { chat: imageChat, path: '../' + preparedImage.fileName }), /文件名无效/)
+
+  rejectImage = true
+  const rejectedChat = randomUUID()
+  await send(false, { chat: rejectedChat, text: 'GENERATED_IMAGE_FIXTURE', user: 7,
+    sessionToken: 'test-session', grantCheckedAt: Date.now(), key: 'active-chat-key' })
+  await idle(rejectedChat)
+  assert.equal(imageResolutions.length, 2)
+  assert.equal(generated.length, 2)
+  assert.equal(generated.at(-1).authorization, 'Bearer image-fixture-key')
+  assert.equal(chatAuthorizations.at(-1), 'Bearer active-chat-key')
+  assert.deepEqual(imageInvalidations.map(({ user, imageGroupId, cacheVersion }) => [user, imageGroupId, cacheVersion]), [[7, 4, 8]])
+  assert.deepEqual(invalidations.map(({ group }) => group), [2])
+  const denial = JSON.parse(calls.at(-1).input.findLast(message => message.type === 'function_call_output').output).results[0]
+  assert.deepEqual([denial.stage, denial.httpStatus, denial.groupId, denial.upstreamCode], ['upstream', 403, 4, 'group_not_allowed'])
   await rpc('run.set', { chat: imageChat, run: { mode: 'plan', expected: { mode: 'agent' } } })
   await send(false, { chat: imageChat, text: 'GENERATED_IMAGE_FIXTURE' })
   await idle(imageChat)
-  assert.equal(generated.length, 1)
+  assert.equal(generated.length, 2)
+  assert.equal(imageResolutions.length, 2)
   assert.ok(!declaredTools(calls.at(-1)).some(tool => tool.name === 'generate_images'))
 
 })

@@ -699,7 +699,7 @@ func (p *peer) process() {
 				target = p.transportOps
 			case "command.decide", "diagnostics.ping", "computer.stop":
 				target = p.controls
-			case "models.sync", "models":
+			case "models.sync", "models", "image.models":
 				target = p.catalogOps
 			case "agent.upgrade":
 				// Downloads can run while the peer continues to use the workspace.
@@ -810,6 +810,50 @@ func (p *peer) revalidate() error {
 	}
 	p.validated = u.checked
 	return nil
+}
+
+func (p *peer) validateImageSelection(value any) (map[string]any, error) {
+	patch, ok := value.(map[string]any)
+	if !ok {
+		return nil, errors.New("生图配置无效")
+	}
+	for key := range patch {
+		if key != "model" && key != "groupId" {
+			return nil, errors.New("生图配置无效")
+		}
+	}
+	if len(patch) == 0 {
+		return patch, nil
+	}
+	modelID, ok := patch["model"].(string)
+	modelID = strings.TrimSpace(modelID)
+	if !ok || (modelID != "" && !imageModelID.MatchString(modelID)) {
+		return nil, fmt.Errorf("请选择有效的生图模型，%s", imageSelectionHelp)
+	}
+	var groupID int64
+	rawGroup, groupProvided := patch["groupId"]
+	if rawGroup != nil {
+		// MessagePack can decode a group number into several Go integer types.
+		raw, err := json.Marshal(rawGroup)
+		if err != nil || json.Unmarshal(raw, &groupID) != nil || groupID <= 0 || groupID > 1<<53-1 {
+			return nil, fmt.Errorf("请选择有效的生图分组，%s", imageSelectionHelp)
+		}
+	}
+	if modelID == "" && groupID == 0 {
+		return map[string]any{"groupId": nil, "model": ""}, nil
+	}
+	if groupProvided && (groupID == 0 || modelID == "") {
+		return nil, fmt.Errorf("生图分组和模型须同时选择，%s", imageSelectionHelp)
+	}
+	catalog, err := p.a.imageCatalog(p.ctx, p.modelAccount())
+	if err != nil {
+		return nil, err
+	}
+	id, _, err := catalog.resolve(groupID, 0, modelID, "")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"groupId": id, "model": modelID}, nil
 }
 
 func (p *peer) call(q rpc, route string) (any, error) {
@@ -1063,6 +1107,8 @@ func (p *peer) call(q rpc, route string) (any, error) {
 	case "models":
 		catalog, err := a.modelCatalog(p.ctx, p.modelAccount(), true)
 		return catalog.models, err
+	case "image.models":
+		return a.imageCatalog(p.ctx, p.modelAccount())
 	case "run.get", "run.set", "goal.pause", "goal.stop":
 		if a.engine != "paseo" || len(q.Chat) != 36 {
 			return nil, errors.New("运行设置需要新版设备 Agent")
@@ -1075,6 +1121,13 @@ func (p *peer) call(q rpc, route string) (any, error) {
 	case "capabilities.get", "capabilities.set", "computer.permission", "computer.stop", "chat.generatedImage":
 		if a.engine != "paseo" {
 			return nil, errors.New("请先升级 iAgent 设备端")
+		}
+		if value, exists := q.Capabilities["imageGeneration"]; q.Op == "capabilities.set" && exists {
+			selection, err := p.validateImageSelection(value)
+			if err != nil {
+				return nil, err
+			}
+			q.Capabilities["imageGeneration"] = selection
 		}
 		args := map[string]any{"chat": q.Chat, "path": q.Path, "capabilities": q.Capabilities}
 		if q.Op == "chat.generatedImage" && (q.Offset != 0 || q.Limit != 0) {
