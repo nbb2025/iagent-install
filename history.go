@@ -34,6 +34,7 @@ type historyReplySource struct {
 }
 
 type historyMessage struct {
+	TurnID string              `json:"turnId,omitempty"`
 	Seq    int64               `json:"seq"`
 	ID     string              `json:"id"`
 	Role   string              `json:"role"`
@@ -57,6 +58,8 @@ type historySnapshot struct {
 	Project       string           `json:"project"`
 	Busy          bool             `json:"busy"`
 	More          bool             `json:"more"`
+	Before        int64            `json:"before,omitempty"`
+	generation    uint64
 }
 
 type historyWatch struct {
@@ -92,6 +95,7 @@ type historyUpdate struct {
 	Project       *string                `json:"project,omitempty"`
 	Busy          *bool                  `json:"busy,omitempty"`
 	More          *bool                  `json:"more,omitempty"`
+	Before        *int64                 `json:"before,omitempty"`
 }
 
 // The desktop can attach question or tool details to an approval. Preserve
@@ -339,13 +343,83 @@ func (view *historyWatch) update(next historySnapshot) (historyUpdate, bool) {
 	if prior.More != next.More {
 		update.More = &next.More
 	}
+	if prior.Before != next.Before {
+		update.Before = &next.Before
+	}
 	changed := len(update.Messages) > 0 || len(update.Removed) > 0 ||
-		update.Approvals != nil || update.Project != nil || update.Busy != nil || update.More != nil
+		update.Approvals != nil || update.Project != nil || update.Busy != nil || update.More != nil || update.Before != nil
 	// Approval text must match the pending command before the browser enables execution.
 	if changed && (!next.Busy || len(next.Approvals) > 0) {
 		update.Digest = next.digest()
 	}
 	return update, changed
+}
+
+type engineHistoryControl interface {
+	historyControl(context.Context, EnginePeer, rpc) (historySnapshot, bool, error)
+}
+
+func (p *peer) dispatchHistory(port EnginePort, enginePeer EnginePeer, q rpc) (any, error) {
+	descriptor := port.Descriptor()
+	watch := q.Op == "history.watch"
+	pageRequest := q.Op == "history.page"
+	if descriptor.StructuredErrors {
+		if err := enginePeer.require("history.v2"); err != nil {
+			return nil, err
+		}
+		if !bridgeIdentifier(q.Chat) || (!pageRequest && !bridgeIdentifier(q.Subscription)) || (pageRequest && q.Before <= 0) {
+			return nil, newBridgeError("INVALID_ARGUMENT", "Invalid history cursor or subscription")
+		}
+		if q.HistoryDigestVersion != 0 && q.HistoryDigestVersion != descriptor.HistoryVersion {
+			return nil, newBridgeError("UNSUPPORTED", "The engine requires history digest version 2")
+		}
+	} else if len(q.Chat) != 36 || (!pageRequest && (q.Subscription == "" || len(q.Subscription) > 100)) || (pageRequest && q.Before <= 0) {
+		return nil, errors.New("会话订阅无效")
+	}
+	if watch {
+		p.mu.Lock()
+		p.history = nil
+		p.viewChat = ""
+		p.mu.Unlock()
+	}
+	var page historySnapshot
+	var reset bool
+	var err error
+	if controls, ok := port.(engineHistoryControl); ok && !pageRequest {
+		page, reset, err = controls.historyControl(p.ctx, enginePeer, q)
+	} else if q.Op != "history.check" {
+		before := int64(0)
+		if pageRequest {
+			before = q.Before
+		}
+		page, err = port.History(p.ctx, enginePeer, q.Chat, before)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if q.Op == "history.check" {
+		reply := p.checkHistory(q.Chat, q.Subscription)
+		if reset {
+			p.mu.Lock()
+			if view := p.history; view != nil && view.chat == q.Chat && view.subscription == q.Subscription {
+				p.history = nil
+			}
+			p.mu.Unlock()
+			reply = map[string]any{"subscription": q.Subscription, "reset": true}
+		}
+		if descriptor.HistoryVersion == 2 {
+			reply["digestVersion"] = 2
+		}
+		return reply, nil
+	}
+	if descriptor.HistoryVersion == 2 || q.HistoryDigestVersion == 2 {
+		page.DigestVersion = 2
+	}
+	hash := page.digest()
+	if watch {
+		return historyWatchResponse{Subscription: q.Subscription, History: page, Digest: hash}, nil
+	}
+	return map[string]any{"history": page, "digest": hash}, nil
 }
 
 func (p *peer) startHistoryWatch(chat string, response historyWatchResponse) {
@@ -378,13 +452,13 @@ func (p *peer) sendHistoryUpdate() {
 		p.resetHistoryWatch(route, view)
 		return
 	}
-	next, err := p.port.history(p, view.chat)
-	if err != nil {
+	next, err := p.port.History(p.ctx, p.enginePeer(route), view.chat, 0)
+	if err != nil || next.generation != view.snapshot.generation {
 		p.resetHistoryWatch(route, view)
 		return
 	}
 	update, changed := view.update(next)
-	if p.port.bridge {
+	if next.DigestVersion == 2 && p.descriptor.HistoryVersion == 2 {
 		update.DigestVersion = 2
 	}
 	if !changed {
@@ -418,7 +492,7 @@ func (p *peer) resetHistoryWatch(route string, view *historyWatch) {
 	p.history = nil
 	p.mu.Unlock()
 	reset := map[string]any{"event": "history.reset", "subscription": view.subscription}
-	if p.port.bridge {
+	if p.descriptor.HistoryVersion == 2 {
 		reset["digestVersion"] = 2
 	}
 	if err := p.send(route, reset); err != nil {

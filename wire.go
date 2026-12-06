@@ -46,17 +46,33 @@ func randomID(size int) string {
 }
 
 type messageAttachment struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	MIME string `json:"mime"`
-	Data string `json:"data"`
+	UploadID string `json:"uploadId,omitempty"`
+	ID       string `json:"id,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	MIME     string `json:"mime"`
+	Data     string `json:"data"`
 }
 
 type rpc struct {
 	params               map[string]any
 	BridgeProtocol       *int                `json:"bridgeProtocol,omitempty"`
 	ClientCapabilities   []string            `json:"clientCapabilities,omitempty"`
+	Cursor               string              `json:"cursor,omitempty"`
+	UploadID             string              `json:"uploadId,omitempty"`
+	AttachmentIDs        []string            `json:"attachmentIds,omitempty"`
+	Data                 string              `json:"data,omitempty"`
+	MIME                 string              `json:"mime,omitempty"`
+	Size                 int64               `json:"size,omitempty"`
+	SHA256               string              `json:"sha256,omitempty"`
 	RootID               string              `json:"rootId,omitempty"`
+	OperationID          string              `json:"operationId,omitempty"`
+	Action               string              `json:"action,omitempty"`
+	LastTurnID           string              `json:"lastTurnId,omitempty"`
+	ProviderID           string              `json:"providerId,omitempty"`
+	ModelID              string              `json:"modelId,omitempty"`
+	AnswersByID          map[string][]string `json:"answersById,omitempty"`
 	ExpectedTurnID       string              `json:"expectedTurnId,omitempty"`
 	Answers              [][]string          `json:"answers,omitempty"`
 	Attachments          []messageAttachment `json:"attachments,omitempty"`
@@ -96,6 +112,31 @@ type rpc struct {
 	Group                int64                    `json:"group"`
 	Before               int64                    `json:"before"`
 }
+type engineProblem struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+	Reason  string `json:"reason,omitempty"`
+	CanRead bool   `json:"canRead,omitempty"`
+	CanFork bool   `json:"canFork,omitempty"`
+}
+
+func (p *engineProblem) Error() string { return p.Message }
+
+func engineError(err error) any {
+	var engine *engineProblem
+	var bridge *bridgeProblem
+	switch {
+	case errors.As(err, &engine):
+		return engine
+	case errors.As(err, &bridge):
+		return bridge
+	case errors.Is(err, context.DeadlineExceeded):
+		return &engineProblem{Code: "BUSY", Message: "The engine request timed out"}
+	default:
+		return &engineProblem{Code: "ENGINE_UNAVAILABLE", Message: "The engine could not complete the request"}
+	}
+}
+
 type packet struct {
 	Installation *deviceInstallation `json:"installation,omitempty"`
 	RemoteRevoke bool                `json:"remoteRevoke,omitempty"`

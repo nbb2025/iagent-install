@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -82,55 +83,37 @@ var bridgeOperations = map[string]bridgeOperation{
 }
 
 type bridgeBackend struct {
-	agent          *agent
-	ipc            *bridgeIPC
-	capabilities   []string
-	workspaces     workspaces
-	deviceSequence int64 // Owned by the IPC reader.
+	agent        *agent
+	ipc          *bridgeIPC
+	capabilities []string
+	workspaces   workspaces
+	events       chan EngineEvent
+	eventMu      sync.Mutex
+	sequences    map[string]int64
 }
 
 func newBridgeBackend(a *agent, ipc *bridgeIPC, capabilities []string) *bridgeBackend {
-	return &bridgeBackend{agent: a, ipc: ipc, capabilities: bridgeIntersection(capabilities, nil)}
+	return &bridgeBackend{agent: a, ipc: ipc, capabilities: bridgeIntersection(capabilities, nil),
+		events: make(chan EngineEvent, 64), sequences: make(map[string]int64)}
 }
 
-func (b *bridgeBackend) port() peerPort {
-	return peerPort{authorize: b.authorize, call: b.call, history: b.latestHistory, bridge: true}
+func (b *bridgeBackend) Descriptor() EngineDescriptor {
+	return EngineDescriptor{DeviceKind: desktopKind, Engine: desktopKind, BridgeProtocol: bridgeProtocol,
+		BridgeVersion: companionVersion(), Capabilities: b.capabilities, ModelMode: "desktop-config", HistoryVersion: 2, StructuredErrors: true}
 }
 
-func bridgeMetadata(value map[string]any, capabilities []string) {
-	value["deviceKind"] = desktopKind
-	value["engine"] = desktopKind
-	value["bridgeVersion"] = companionVersion()
-	value["bridgeProtocol"] = bridgeProtocol
-	value["capabilities"] = capabilities
-	value["modelMode"] = "desktop-config"
+func (b *bridgeBackend) Detach(peer EnginePeer) {
+	// A replacement transport can already have queued events for this peer ID.
+	b.agent.mu.Lock()
+	defer b.agent.mu.Unlock()
+	if b.agent.peers[peer.PeerID] == nil {
+		b.eventMu.Lock()
+		delete(b.sequences, "peer:"+peer.PeerID)
+		b.eventMu.Unlock()
+	}
 }
 
-// The transport calls authorize with the authenticated peer's authMu held.
-func (b *bridgeBackend) authorize(p *peer, q rpc, reply map[string]any) error {
-	if q.BridgeProtocol != nil && *q.BridgeProtocol != bridgeProtocol {
-		return &bridgeProblem{Code: "UNSUPPORTED", Message: "The companion supports bridge protocol 1",
-			BridgeProtocol: bridgeProtocol, BridgeVersion: companionVersion()}
-	}
-	if _, provided := q.params["clientCapabilities"]; provided && q.ClientCapabilities == nil {
-		q.ClientCapabilities = []string{}
-	}
-	p.capabilities = bridgeIntersection(b.capabilities, q.ClientCapabilities)
-	bridgeMetadata(reply, p.capabilities)
-	return nil
-}
-
-func (p *peer) bridgeIdentity(capability string) (bridgePeerIdentity, []string, error) {
-	p.authMu.Lock()
-	defer p.authMu.Unlock()
-	if p.user <= 0 || p.user != p.a.owner {
-		return bridgePeerIdentity{}, nil, newBridgeError("FORBIDDEN", "The peer is not authorized for this device")
-	}
-	if capability != "" && !slices.Contains(p.capabilities, capability) {
-		return bridgePeerIdentity{}, nil, newBridgeError("UNSUPPORTED", "This peer did not negotiate "+capability)
-	}
-	return bridgePeerIdentity{OwnerID: p.user, PeerID: p.id}, p.capabilities, nil
-}
+func (b *bridgeBackend) Events() <-chan EngineEvent { return b.events }
 
 func bridgeParams(q rpc) map[string]any {
 	params := maps.Clone(q.params)
@@ -140,10 +123,21 @@ func bridgeParams(q rpc) map[string]any {
 	for _, key := range []string{"id", "op", "token", "authorization", "peer", "peerId", "ownerId", "generation", "rootPath"} {
 		delete(params, key)
 	}
+	if q.Op == "choose" {
+		if q.ProviderID != "" {
+			params["providerId"] = q.ProviderID
+		}
+		if model := firstNonEmpty(q.Model, q.ModelID); model != "" {
+			params["model"] = model
+		}
+		if q.ModelID != "" {
+			params["modelId"] = q.ModelID
+		}
+	}
 	return params
 }
 
-func (b *bridgeBackend) call(p *peer, q rpc, _ string) (any, error) {
+func (b *bridgeBackend) Call(ctx context.Context, p EnginePeer, q rpc) (any, error) {
 	op, ok := bridgeOperations[q.Op]
 	if !ok {
 		return nil, newBridgeError("UNSUPPORTED", "Operation unsupported by the PI-Desktop bridge")
@@ -151,22 +145,21 @@ func (b *bridgeBackend) call(p *peer, q rpc, _ string) (any, error) {
 	// The older approval wire uses command.decide for questions as well.
 	// Explicit question answers use approval.ask, independently of tool approvals.
 	_, answersProvided := q.params["answers"]
-	if q.Op == "command.decide" && (answersProvided || q.Answers != nil || q.params["kind"] == "question" || q.Text != "") {
+	_, namedAnswersProvided := q.params["answersById"]
+	if q.Op == "command.decide" && (answersProvided || namedAnswersProvided || q.Answers != nil || q.params["kind"] == "question" || q.Text != "") {
 		op.capability = "approval.ask"
 	}
-	peer, capabilities, err := p.bridgeIdentity(op.capability)
-	if err != nil {
+	if err := p.require(op.capability); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(p.ctx, bridgeRequestTimeout)
+	peer := bridgePeerIdentity{OwnerID: p.OwnerID, PeerID: p.PeerID}
+	ctx, cancel := context.WithTimeout(ctx, bridgeRequestTimeout)
 	defer cancel()
 	if op.rootAccess != "" {
 		return b.workspace(ctx, peer, q, op.rootAccess)
 	}
 	params := bridgeParams(q)
 	switch q.Op {
-	case "history.watch", "history.check", "history.page":
-		return b.history(ctx, p, peer, q)
 	case "choose", "send":
 		params["modelMode"] = "desktop-config"
 	case "session.steer":
@@ -185,13 +178,9 @@ func (b *bridgeBackend) call(p *peer, q rpc, _ string) (any, error) {
 		return nil, err
 	}
 	if q.Op == "state" {
-		state, ok := value.(map[string]any)
-		if !ok {
+		if _, ok := value.(map[string]any); !ok {
 			return nil, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop state")
 		}
-		bridgeMetadata(state, capabilities)
-		state["historyIntegrity"] = 2
-		state["historyUpdates"] = slices.Contains(capabilities, "history.v2")
 	}
 	return value, nil
 }
@@ -280,74 +269,38 @@ func (b *bridgeBackend) generatedImage(ctx context.Context, peer bridgePeerIdent
 	return image, nil
 }
 
-func (b *bridgeBackend) history(ctx context.Context, p *peer, peer bridgePeerIdentity, q rpc) (any, error) {
-	if !bridgeIdentifier(q.Chat) || (q.Op != "history.page" && !bridgeIdentifier(q.Subscription)) ||
-		(q.Op == "history.page" && q.Before <= 0) {
-		return nil, newBridgeError("INVALID_ARGUMENT", "Invalid history cursor or subscription")
-	}
-	if q.HistoryDigestVersion != 0 && q.HistoryDigestVersion != 2 {
-		return nil, newBridgeError("UNSUPPORTED", "The companion requires history digest version 2")
-	}
-	params := map[string]any{"chat": q.Chat, "digestVersion": 2}
-	if q.Op == "history.page" {
-		params["before"] = q.Before
-	} else {
-		params["subscription"] = q.Subscription
-	}
-	if q.Op == "history.watch" {
-		p.mu.Lock()
-		p.history = nil
-		p.mu.Unlock()
-	}
-	raw, err := b.ipc.call(ctx, peer, q.Op, params)
+// Preserve the Desktop IPC watch/check handshake while sharing the wire watch.
+func (b *bridgeBackend) historyControl(ctx context.Context, p EnginePeer, q rpc) (historySnapshot, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, bridgeRequestTimeout)
+	defer cancel()
+	identity := bridgePeerIdentity{OwnerID: p.OwnerID, PeerID: p.PeerID}
+	raw, err := b.ipc.call(ctx, identity, q.Op, map[string]any{"chat": q.Chat, "digestVersion": 2, "subscription": q.Subscription})
 	if err != nil {
-		return nil, err
+		return historySnapshot{}, false, err
 	}
 	if q.Op == "history.check" {
 		var check struct{ Reset bool }
 		if err := json.Unmarshal(raw, &check); err != nil {
-			return nil, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop history check")
+			return historySnapshot{}, false, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop history check")
 		}
-		reply := p.checkHistory(q.Chat, q.Subscription)
-		if check.Reset {
-			p.mu.Lock()
-			if view := p.history; view != nil && view.chat == q.Chat && view.subscription == q.Subscription {
-				p.history = nil
-			}
-			p.mu.Unlock()
-			reply = map[string]any{"subscription": q.Subscription, "reset": true}
-		}
-		reply["digestVersion"] = 2
-		return reply, nil
+		return historySnapshot{}, check.Reset, nil
 	}
 	page, err := bridgeHistoryPage(raw)
-	if err != nil {
-		return nil, err
-	}
-	hash := page.digest()
-	if q.Op == "history.watch" {
-		return historyWatchResponse{Subscription: q.Subscription, History: page, Digest: hash}, nil
-	}
-	return map[string]any{"history": page, "digest": hash}, nil
+	return page, false, err
 }
 
-func (b *bridgeBackend) latestHistory(p *peer, chat string) (historySnapshot, error) {
-	identity, _, err := p.bridgeIdentity("history.v2")
-	if err != nil {
+func (b *bridgeBackend) History(ctx context.Context, p EnginePeer, chat string, before int64) (historySnapshot, error) {
+	if err := p.require("history.v2"); err != nil {
 		return historySnapshot{}, err
 	}
-	ctx, cancel := context.WithTimeout(p.ctx, bridgeRequestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, bridgeRequestTimeout)
 	defer cancel()
-	raw, err := b.ipc.call(ctx, identity, "history.page", map[string]any{"chat": chat, "before": 0, "digestVersion": 2})
+	raw, err := b.ipc.call(ctx, bridgePeerIdentity{OwnerID: p.OwnerID, PeerID: p.PeerID}, "history.page",
+		map[string]any{"chat": chat, "before": before, "digestVersion": 2})
 	if err != nil {
 		return historySnapshot{}, err
 	}
 	return bridgeHistoryPage(raw)
-}
-
-type bridgePeerEvent struct {
-	name  string
-	value json.RawMessage
 }
 
 var bridgeEvents = map[string]string{
@@ -357,96 +310,41 @@ var bridgeEvents = map[string]string{
 	"ask_user": "approval.ask", "chat.delta": "turn.send", "invalidate": "",
 }
 
+func (b *bridgeBackend) emit(e EngineEvent) {
+	select {
+	case b.events <- e:
+	case <-b.agent.ctx.Done():
+	}
+}
+
 func (b *bridgeBackend) event(event bridgeEvent) {
 	id, targeted := strings.CutPrefix(event.Stream, "peer:")
 	if event.Stream != "device" && (!targeted || id == "") {
 		return
 	}
 	b.agent.mu.Lock()
-	defer b.agent.mu.Unlock()
-	sequence := &b.deviceSequence
-	if targeted {
-		p := b.agent.peers[id]
-		if p == nil {
-			return
-		}
-		sequence = &p.bridgeSequence
+	if targeted && b.agent.peers[id] == nil {
+		b.agent.mu.Unlock()
+		return
 	}
-	prior := *sequence
+	b.eventMu.Lock()
+	prior := b.sequences[event.Stream]
+	if event.Seq > prior {
+		b.sequences[event.Stream] = event.Seq
+	}
+	b.eventMu.Unlock()
+	b.agent.mu.Unlock()
 	if event.Seq <= prior {
 		return
 	}
-	*sequence = event.Seq
-	_, known := bridgeEvents[event.Event]
-	for peerID, p := range b.agent.peers {
-		if targeted && id != peerID {
-			continue
-		}
-		if prior != 0 && event.Seq != prior+1 {
-			p.queueBridgeEvent(bridgePeerEvent{name: "invalidate"})
-		}
-		if known {
-			p.queueBridgeEvent(bridgePeerEvent{name: event.Event, value: event.Value})
-		}
+	if prior != 0 && event.Seq != prior+1 {
+		b.emit(EngineEvent{Name: "invalidate", PeerID: id})
 	}
-}
-
-func (p *peer) queueBridgeEvent(event bridgePeerEvent) {
-	select {
-	case p.bridgeEvents <- event:
-	default:
-		select {
-		case p.missed <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (p *peer) deliverBridgeEvent(event bridgePeerEvent) {
-	if _, _, err := p.bridgeIdentity(bridgeEvents[event.name]); err != nil || p.revalidate() != nil {
-		return
-	}
-	p.mu.Lock()
-	route, view := p.active, p.history
-	p.mu.Unlock()
-	if route == "" {
-		return
-	}
-	if event.name == "invalidate" {
-		if view != nil {
-			p.resetHistoryWatch(route, view)
-		}
-		_ = p.send(route, map[string]string{"event": "invalidate"})
-		return
-	}
-	value, err := decodeBridgeValue(event.value)
-	if err != nil {
-		return
-	}
-	payload, ok := value.(map[string]any)
-	if !ok {
-		payload = make(map[string]any)
-	}
-	switch event.name {
-	case "history.changed", "history.update", "history.reset":
-		if view == nil {
-			return // The initial watch queues a refresh after its response.
-		}
-		if chat, _ := payload["chat"].(string); chat != "" && chat != view.chat {
-			return
-		}
-		if subscription, _ := payload["subscription"].(string); subscription != "" && subscription != view.subscription {
-			return
-		}
-		if event.name == "history.reset" {
-			p.resetHistoryWatch(route, view)
-		} else {
-			p.queueUpdate()
-		}
-	default:
-		payload["event"] = event.name
-		if err := p.send(route, payload); err != nil && errors.Is(err, errWireLimit) {
-			p.queueBridgeEvent(bridgePeerEvent{name: "invalidate"})
+	if capability, known := bridgeEvents[event.Event]; known {
+		value, err := decodeBridgeValue(event.Value)
+		if err == nil {
+			payload, _ := value.(map[string]any)
+			b.emit(EngineEvent{Name: event.Event, PeerID: id, Capability: capability, Value: payload})
 		}
 	}
 }
@@ -503,12 +401,7 @@ func (b *bridgeBackend) workspace(ctx context.Context, peer bridgePeerIdentity, 
 		value, err = b.files(ctx, root, project, q)
 	}
 	if err == nil && (access == "write" || access == "git-write") {
-		data, _ := json.Marshal(map[string]string{"project": q.Project, "rootId": grant.ID, "path": q.Path})
-		b.agent.mu.Lock()
-		for _, p := range b.agent.peers {
-			p.queueBridgeEvent(bridgePeerEvent{name: "fs", value: data})
-		}
-		b.agent.mu.Unlock()
+		b.emit(EngineEvent{Name: "fs", Capability: "files.read", Value: map[string]any{"project": q.Project, "rootId": grant.ID, "path": q.Path}})
 	}
 	return value, err
 }

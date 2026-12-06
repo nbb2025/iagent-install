@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -136,22 +138,25 @@ func (a *agent) local(w http.ResponseWriter, r *http.Request) {
 }
 
 type uplinkPort struct {
-	peer         peerPort
+	peer         EnginePort
 	installation *deviceInstallation
 	ready        func(string)
 	reconnecting func()
 	revoked      func()
 }
 
-func standaloneUplinkPort() uplinkPort {
-	return uplinkPort{peer: standalonePeerPort(), installation: runningInstallation()}
+func (a *agent) standaloneUplinkPort() uplinkPort {
+	return uplinkPort{peer: standaloneEngine{name: a.engine}, installation: runningInstallation()}
 }
 
 func (a *agent) runUplink() {
-	a.runUplinkWith(standaloneUplinkPort())
+	a.runUplinkWith(a.standaloneUplinkPort())
 }
 
 func (a *agent) runUplinkWith(port uplinkPort) {
+	if events := port.peer.Events(); events != nil {
+		go a.forwardEngineEvents(events)
+	}
 	delay := time.Second
 	var previousRelay string
 	for a.ctx.Err() == nil {
@@ -182,7 +187,7 @@ func (a *agent) runUplinkWith(port uplinkPort) {
 	}
 }
 func (a *agent) uplink() error {
-	return a.uplinkWith(standaloneUplinkPort())
+	return a.uplinkWith(a.standaloneUplinkPort())
 }
 
 func (a *agent) uplinkWith(port uplinkPort) error {
@@ -410,35 +415,173 @@ type queuedRPC struct {
 	route   string
 }
 
-type peerPort struct {
-	authorize func(*peer, rpc, map[string]any) error
-	call      func(*peer, rpc, string) (any, error)
-	history   func(*peer, string) (historySnapshot, error)
-	sent      func(*peer, any, error)
-	close     func(*peer)
-	bridge    bool
+type EnginePort interface {
+	Descriptor() EngineDescriptor
+	Call(ctx context.Context, peer EnginePeer, request rpc) (any, error)
+	History(ctx context.Context, peer EnginePeer, chat string, before int64) (historySnapshot, error)
+	Detach(peer EnginePeer)
+	Events() <-chan EngineEvent
 }
 
-func standalonePeerPort() peerPort {
-	return peerPort{
-		call: (*peer).callStandalone,
-		history: func(p *peer, chat string) (historySnapshot, error) {
-			return p.a.historySnapshot(p.ctx, chat, 0)
-		},
-		sent: func(p *peer, value any, err error) {
-			if upgrade, ok := value.(agentUpgradeReply); ok && upgrade.handoff != nil {
-				go p.a.finishUpgrade(upgrade.handoff, err)
+type EngineDescriptor struct {
+	DeviceKind, Engine, EngineVersion, ModelMode string
+	BridgeProtocol, HistoryVersion               int
+	BridgeVersion                                string
+	Capabilities                                 []string
+	StructuredErrors                             bool
+}
+
+func (d EngineDescriptor) describe(reply map[string]any, capabilities []string) {
+	reply["deviceKind"], reply["engine"], reply["modelMode"] = d.DeviceKind, d.Engine, d.ModelMode
+	reply["capabilities"] = capabilities
+	if d.EngineVersion != "" {
+		reply["engineVersion"] = d.EngineVersion
+	}
+	if d.BridgeProtocol != 0 {
+		reply["bridgeProtocol"], reply["bridgeVersion"] = d.BridgeProtocol, d.BridgeVersion
+	}
+}
+
+func (d EngineDescriptor) negotiate(q rpc) []string {
+	result := make([]string, 0, len(d.Capabilities))
+	_, provided := q.params["clientCapabilities"]
+	for _, capability := range d.Capabilities {
+		if (!provided && q.ClientCapabilities == nil) || slices.Contains(q.ClientCapabilities, capability) {
+			result = append(result, capability)
+		}
+	}
+	return result
+}
+
+type EnginePeer struct {
+	OwnerID      int64
+	PeerID       string
+	Capabilities []string
+
+	// Standalone uses the existing route and local device services during migration.
+	transport *peer
+	route     string
+}
+
+func (p EnginePeer) require(capability string) error {
+	if p.OwnerID <= 0 {
+		return newBridgeError("FORBIDDEN", "The peer is not authorized for this device")
+	}
+	if capability != "" && !slices.Contains(p.Capabilities, capability) {
+		return newBridgeError("UNSUPPORTED", "This peer did not negotiate "+capability)
+	}
+	return nil
+}
+
+type EngineEvent struct {
+	PeerID, Name, Capability string
+	Value                    map[string]any
+}
+
+type standaloneEngine struct{ name string }
+
+func standalonePeerPort() EnginePort { return standaloneEngine{} }
+
+func (e standaloneEngine) Descriptor() EngineDescriptor {
+	return EngineDescriptor{DeviceKind: "agent", Engine: firstNonEmpty(e.name, "agent"), HistoryVersion: 1}
+}
+
+func (standaloneEngine) Call(_ context.Context, p EnginePeer, q rpc) (any, error) {
+	return p.transport.callStandalone(q, p.route)
+}
+
+func (standaloneEngine) History(ctx context.Context, p EnginePeer, chat string, before int64) (historySnapshot, error) {
+	return p.transport.a.historySnapshot(ctx, chat, before)
+}
+
+func (standaloneEngine) Detach(p EnginePeer)        { p.transport.detachTerminals() }
+func (standaloneEngine) Events() <-chan EngineEvent { return nil }
+
+func (p *peer) enginePeer(route string) EnginePeer {
+	p.authMu.Lock()
+	defer p.authMu.Unlock()
+	return EnginePeer{OwnerID: p.user, PeerID: p.id, Capabilities: p.capabilities, transport: p, route: route}
+}
+
+func (a *agent) forwardEngineEvents(events <-chan EngineEvent) {
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case e, ok := <-events:
+			if !ok {
+				return
 			}
-		},
-		close: (*peer).detachTerminals,
+			a.mu.Lock()
+			for id, p := range a.peers {
+				if e.PeerID == "" || id == e.PeerID {
+					p.queueEngineEvent(e)
+				}
+			}
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (p *peer) queueEngineEvent(event EngineEvent) {
+	select {
+	case p.engineEvents <- event:
+	default:
+		select {
+		case p.missed <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *peer) deliverEngineEvent(event EngineEvent) {
+	if p.enginePeer("").require(event.Capability) != nil || p.revalidate() != nil {
+		return
+	}
+	p.mu.Lock()
+	route, view := p.active, p.history
+	p.mu.Unlock()
+	if route == "" {
+		return
+	}
+	switch event.Name {
+	case "invalidate":
+		if view != nil {
+			p.resetHistoryWatch(route, view)
+		}
+		_ = p.send(route, map[string]string{"event": "invalidate"})
+	case "history.changed", "history.update", "history.reset":
+		if view == nil {
+			return
+		}
+		if chat, _ := event.Value["chat"].(string); chat != "" && chat != view.chat {
+			return
+		}
+		if subscription, _ := event.Value["subscription"].(string); subscription != "" && subscription != view.subscription {
+			return
+		}
+		if event.Name == "history.reset" {
+			p.resetHistoryWatch(route, view)
+		} else {
+			p.queueUpdate()
+		}
+	default:
+		payload := maps.Clone(event.Value)
+		if payload == nil {
+			payload = make(map[string]any)
+		}
+		payload["event"] = event.Name
+		if err := p.send(route, payload); errors.Is(err, errWireLimit) {
+			p.queueEngineEvent(EngineEvent{Name: "invalidate"})
+		}
 	}
 }
 
 type peer struct {
-	port           peerPort
+	port           EnginePort
+	descriptor     EngineDescriptor
 	capabilities   []string // Protected by authMu.
-	bridgeEvents   chan bridgePeerEvent
-	bridgeSequence int64 // Protected by the agent mutex.
+	engineEvents   chan EngineEvent
 	ops            chan queuedRPC
 	readOps        chan queuedRPC
 	catalogOps     chan queuedRPC
@@ -472,16 +615,16 @@ type peer struct {
 }
 
 func (a *agent) newPeer(id, pub string, s *socket, local bool) (*peer, error) {
-	return a.startPeer(id, pub, s, local, standalonePeerPort())
+	return a.startPeer(id, pub, s, local, standaloneEngine{name: a.engine})
 }
 
-func (a *agent) startPeer(id, pub string, s *socket, local bool, port peerPort) (*peer, error) {
+func (a *agent) startPeer(id, pub string, s *socket, local bool, port EnginePort) (*peer, error) {
 	keys, e := keysFor(a.store.identity, pub, "workspace", false)
 	if e != nil {
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	p := &peer{a: a, port: port, id: id, keys: keys, signal: s, local: local, ctx: ctx, cancel: cancel, incoming: make(chan incoming, 24), updates: make(chan struct{}, 1), deltas: make(chan streamDelta, 24)}
+	p := &peer{a: a, port: port, descriptor: port.Descriptor(), id: id, keys: keys, signal: s, local: local, ctx: ctx, cancel: cancel, incoming: make(chan incoming, 24), updates: make(chan struct{}, 1), deltas: make(chan streamDelta, 24)}
 	p.events = make(chan workEvent, 32)
 	p.notices = make(chan workEvent, 32)
 	p.ops = make(chan queuedRPC, 32)
@@ -490,9 +633,7 @@ func (a *agent) startPeer(id, pub string, s *socket, local bool, port peerPort) 
 	p.transportOps = make(chan queuedRPC, 64)
 	p.catalogOps = make(chan queuedRPC, 4)
 	p.missed = make(chan struct{}, 1)
-	if port.bridge {
-		p.bridgeEvents = make(chan bridgePeerEvent, 32)
-	}
+	p.engineEvents = make(chan EngineEvent, 32)
 	a.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		a.mu.Unlock()
@@ -540,9 +681,7 @@ func (p *peer) close() {
 			delete(p.a.peers, p.id)
 		}
 		p.a.mu.Unlock()
-		if p.port.close != nil {
-			p.port.close(p)
-		}
+		p.port.Detach(p.enginePeer(""))
 		p.mu.Lock()
 		link := p.rtc
 		p.rtc = nil
@@ -651,11 +790,11 @@ func (p *peer) notifications() {
 				}
 				_ = p.send(route, e)
 			}
-		case event := <-p.bridgeEvents:
-			p.deliverBridgeEvent(event)
+		case event := <-p.engineEvents:
+			p.deliverEngineEvent(event)
 		case <-p.missed:
-			if p.port.bridge {
-				p.deliverBridgeEvent(bridgePeerEvent{name: "invalidate"})
+			if p.descriptor.StructuredErrors {
+				p.deliverEngineEvent(EngineEvent{Name: "invalidate"})
 				continue
 			}
 			p.mu.Lock()
@@ -726,7 +865,7 @@ func (p *peer) process() {
 				p.close()
 				return
 			}
-			if p.port.bridge && unpack(raw, &q.params) != nil {
+			if p.descriptor.StructuredErrors && unpack(raw, &q.params) != nil {
 				p.close()
 				return
 			}
@@ -751,11 +890,11 @@ func (p *peer) process() {
 				"extensions.list", "extensions.get", "extensions.loaded", "projects.browse", "chat.attachment", "capabilities.get", "chat.generatedImage":
 				target = p.readOps
 			}
-			if p.port.bridge {
+			if p.descriptor.StructuredErrors {
 				switch q.Op {
 				case "ask_user", "chat.stop", "session.steer":
 					target = p.controls
-				case "projects", "workspace-roots", "sessions.list", "history.page":
+				case "projects", "workspace-roots", "sessions.list", "history.page", "operation.status", "session.activity":
 					target = p.readOps
 				}
 			}
@@ -803,8 +942,12 @@ func (p *peer) respond(requests <-chan queuedRPC) {
 			value, e := p.dispatch(q, request.route, p.port)
 			reply := map[string]any{"id": q.ID}
 			if e != nil {
-				if p.port.bridge {
-					reply["error"] = bridgeError(e)
+				if p.descriptor.StructuredErrors {
+					if p.descriptor.DeviceKind == desktopKind {
+						reply["error"] = bridgeError(e)
+					} else {
+						reply["error"] = engineError(e)
+					}
 				} else {
 					reply["error"] = e.Error()
 				}
@@ -813,17 +956,17 @@ func (p *peer) respond(requests <-chan queuedRPC) {
 			}
 			negotiating := q.Op == "offer" || q.Op == "ice.candidate" || q.Op == "activate" || q.Op == "authorize" || q.Op == "route.barrier"
 			limit := wireLimit
-			if !p.port.bridge && q.Op == "chat.generatedImage" {
+			if !p.descriptor.StructuredErrors && q.Op == "chat.generatedImage" {
 				limit = largeWireLimit
 			}
 			sendErr := p.sendValueWithLimit(request.route, reply, !negotiating, limit)
-			if p.port.sent != nil {
-				p.port.sent(p, value, sendErr)
+			if upgrade, ok := value.(agentUpgradeReply); ok && upgrade.handoff != nil {
+				go p.a.finishUpgrade(upgrade.handoff, sendErr)
 			}
 			if errors.Is(sendErr, errWireLimit) {
 				value = nil
 				var problem any = "设备响应过大，无法通过中继传输"
-				if p.port.bridge {
+				if p.descriptor.StructuredErrors {
 					problem = newBridgeError("BUSY", "The device response exceeds the wire limit")
 				}
 				sendErr = p.sendValue(request.route, map[string]any{"id": q.ID, "error": problem}, !negotiating)
@@ -917,24 +1060,25 @@ func (p *peer) call(q rpc, route string) (any, error) {
 	return p.dispatch(q, route, standalonePeerPort())
 }
 
-func (p *peer) dispatch(q rpc, route string, port peerPort) (any, error) {
+func (p *peer) dispatch(q rpc, route string, port EnginePort) (any, error) {
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
 	}
 	a := p.a
+	descriptor := port.Descriptor()
 	if q.Op == "authorize" {
 		if q.ActivateSocket && route != p.socketRoute() {
 			return nil, errors.New("设备连接与请求线路不匹配")
 		}
 		u, err := a.api.who(p.ctx, q.Token)
 		if err != nil {
-			if port.bridge {
+			if descriptor.StructuredErrors {
 				return nil, newBridgeError("FORBIDDEN", "The peer's login could not be verified")
 			}
 			return nil, err
 		}
 		if u.ID != a.owner {
-			if port.bridge {
+			if descriptor.StructuredErrors {
 				return nil, newBridgeError("FORBIDDEN", "This device belongs to another owner")
 			}
 			return nil, errors.New("这台设备属于其他账号")
@@ -950,10 +1094,13 @@ func (p *peer) dispatch(q rpc, route string, port peerPort) (any, error) {
 				return nil, errors.New("设备连接已切换")
 			}
 		}
-		if port.authorize != nil {
-			if err := port.authorize(p, q, reply); err != nil {
-				return nil, err
-			}
+		if descriptor.BridgeProtocol != 0 && q.BridgeProtocol != nil && *q.BridgeProtocol != descriptor.BridgeProtocol {
+			return nil, &bridgeProblem{Code: "UNSUPPORTED", Message: "The companion supports bridge protocol 1",
+				BridgeProtocol: descriptor.BridgeProtocol, BridgeVersion: descriptor.BridgeVersion}
+		}
+		if descriptor.StructuredErrors {
+			p.capabilities = descriptor.negotiate(q)
+			descriptor.describe(reply, p.capabilities)
 		}
 		if q.ActivateSocket {
 			p.active = route
@@ -966,7 +1113,7 @@ func (p *peer) dispatch(q rpc, route string, port peerPort) (any, error) {
 		return reply, nil
 	}
 	if err := p.revalidate(); err != nil {
-		if port.bridge {
+		if descriptor.StructuredErrors {
 			return nil, newBridgeError("FORBIDDEN", "The peer's login is no longer authorized")
 		}
 		return nil, err
@@ -1031,7 +1178,17 @@ func (p *peer) dispatch(q rpc, route string, port peerPort) (any, error) {
 	if !q.acceptedRoute && (active == "" || active != route) {
 		return nil, errors.New("工作区连接尚未就绪")
 	}
-	return port.call(p, q, route)
+	enginePeer := p.enginePeer(route)
+	if q.Op == "history.watch" || q.Op == "history.page" || q.Op == "history.check" {
+		return p.dispatchHistory(port, enginePeer, q)
+	}
+	value, err := port.Call(p.ctx, enginePeer, q)
+	if state, ok := value.(map[string]any); err == nil && ok && q.Op == "state" && descriptor.StructuredErrors {
+		descriptor.describe(state, enginePeer.Capabilities)
+		state["historyIntegrity"] = descriptor.HistoryVersion
+		state["historyUpdates"] = slices.Contains(enginePeer.Capabilities, "history.v2")
+	}
+	return value, err
 }
 
 func (p *peer) callStandalone(q rpc, route string) (any, error) {
@@ -1148,37 +1305,6 @@ func (p *peer) callStandalone(q rpc, route string) (any, error) {
 			"chatAttachments": a.engine == "paseo", "deviceManagement": a.engine == "paseo", "deviceImports": a.engine == "paseo", "webSearch": a.engine == "paseo",
 			"selfUpgrade": a.canSelfUpgrade(), "sessionTools": a.engine == "paseo", "forkBySeq": a.engine == "paseo", "terminalList": true, "terminalCommands": true, "historyUpdates": true, "historyIntegrity": 1,
 		}, nil
-	case "history.watch", "history.check":
-		if len(q.Chat) != 36 || q.Subscription == "" || len(q.Subscription) > 100 {
-			return nil, errors.New("会话订阅无效")
-		}
-		if q.Op == "history.check" {
-			return p.checkHistory(q.Chat, q.Subscription), nil
-		}
-		p.mu.Lock()
-		p.history = nil
-		p.viewChat = ""
-		p.mu.Unlock()
-		page, err := a.historySnapshot(p.ctx, q.Chat, 0)
-		if err != nil {
-			return nil, err
-		}
-		if q.HistoryDigestVersion == 2 {
-			page.DigestVersion = 2
-		}
-		return historyWatchResponse{Subscription: q.Subscription, History: page, Digest: page.digest()}, nil
-	case "history.page":
-		if len(q.Chat) != 36 || q.Before <= 0 {
-			return nil, errors.New("会话翻页位置无效")
-		}
-		page, err := a.historySnapshot(p.ctx, q.Chat, q.Before)
-		if err != nil {
-			return nil, err
-		}
-		if q.HistoryDigestVersion == 2 {
-			page.DigestVersion = 2
-		}
-		return map[string]any{"history": page, "digest": page.digest()}, nil
 	case "history":
 		p.mu.Lock()
 		p.viewChat = q.Chat

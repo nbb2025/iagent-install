@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdh"
@@ -375,6 +376,20 @@ func redeemBinding(ctx context.Context, identity *ecdh.PrivateKey, existing int6
 		return nil, errors.New("工作台返回的端口无效")
 	}
 	return &localBinding{owner: result.Owner, settings: result.Settings, identity: identity}, nil
+}
+
+func readCodingKey(input io.Reader) (string, error) {
+	// Read only the first line so an interactive stdin does not require EOF.
+	reader := bufio.NewReader(io.LimitReader(input, 128))
+	line, err := reader.ReadString('\n')
+	key := strings.TrimSpace(line)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if len(key) != 80 || !strings.HasPrefix(key, "iac_") || key[47] != '.' || !bridgeIdentifier(key) || strings.ContainsAny(key, " \t") {
+		return "", errors.New("invalid coding device key")
+	}
+	return key, nil
 }
 
 type deviceKeyResponse struct {

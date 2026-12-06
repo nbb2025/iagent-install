@@ -1,1 +1,1 @@
-{"version":"v0.2.4","notes":["新增 PI-Desktop 远程桥接子命令（bridge）与精简伴随进程构建（pi_desktop_bridge），支持认证本地 IPC、能力协商、历史摘要 v2、授权工作区文件/Git 沙箱与 512 KiB 加密分块媒体传输。","新增全 7 平台 iagent-bridge 伴随二进制及独立 SHA-256 发布清单，与独立版 iAgent-browser 目录、设备锁与本地端口完全隔离，互不干扰。"]}
+{"version":"v0.2.5","notes":["新增远程 Codex 工作区绑定与设备接入，支持从工作台生成 macOS、Linux 和 Windows 安装命令。","新增 PWA 编码通知派发，并支持通过桥接切换 PI-Desktop 模型。"]}

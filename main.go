@@ -94,13 +94,15 @@ func devCertificate(dir string, ips []net.IP) (tls.Certificate, error) {
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("用法: iagent-browser dev | web | relay | enroll | bridge | agent | allow | uninstall")
+		return errors.New("用法: iagent-browser dev | web | relay | enroll | bridge | codex | agent | allow | uninstall")
 	}
 	mode := os.Args[1]
 	if mode == "bridge" || mode == "version" || (mode == "enroll" && bridgeEnrollmentRequested(os.Args[2:])) {
 		return runBridgeCLI(mode, os.Args[2:])
 	}
 	switch mode {
+	case "codex":
+		return runCodexCLI(os.Args[2:])
 	case "relay":
 		return runRelayCLI(os.Args[2:])
 	case "uninstall":
@@ -109,7 +111,7 @@ func run() error {
 		return runInstallCLI(mode, os.Args[2:])
 	case "dev", "web", "agent", "enroll", "allow", "bound-port":
 	default:
-		return errors.New("可用命令: dev、web、relay、enroll、bridge、agent、allow、uninstall")
+		return errors.New("可用命令: dev、web、relay、enroll、bridge、codex、agent、allow、uninstall")
 	}
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	configDir, _ := os.UserConfigDir()

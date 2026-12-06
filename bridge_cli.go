@@ -292,7 +292,7 @@ func runDesktopBridge(parent context.Context, dir string, input io.Reader, reade
 		defer close(done)
 		firstReady := true
 		a.runUplinkWith(uplinkPort{
-			peer: backend.port(),
+			peer: backend,
 			ready: func(id string) {
 				relay = id
 				if firstReady {

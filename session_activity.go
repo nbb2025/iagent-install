@@ -2,10 +2,19 @@ package main
 
 // Session activity is account-scoped via the authenticated device connection.
 // Transitions carry no message, command, permission arguments or model output.
+type sessionAttention struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	TurnID     string `json:"turnId,omitempty"`
+	CreatedAt  int64  `json:"createdAt"`
+	Actionable bool   `json:"actionable"`
+}
+
 type sessionActivity struct {
-	Chat    string `json:"chat"`
-	Phase   string `json:"phase"`
-	Pending int    `json:"pending,omitempty"`
+	Attention *[]sessionAttention `json:"attention,omitempty"`
+	Chat      string              `json:"chat"`
+	Phase     string              `json:"phase"`
+	Pending   int                 `json:"pending,omitempty"`
 }
 
 func (s *sessionActivity) addPending(kind string) {

@@ -23,10 +23,20 @@ type store struct {
 	meta      map[string]string
 }
 
+const codexKind = "codex"
+
 var errDeviceStoreBusy = errors.New("这个目录已有本地客户端运行")
 
 func openStore(dir string) (*store, error) {
-	return openDeviceStore(dir, nil)
+	if err := rejectCodexDataDir(dir); err != nil {
+		return nil, err
+	}
+	return openDeviceStore(dir, func(meta map[string]string) error {
+		if meta["deviceKind"] == codexKind || meta["deviceKind"] == desktopKind {
+			return errors.New("use a separate standalone Agent data directory")
+		}
+		return nil
+	})
 }
 
 func openDeviceStore(dir string, check func(map[string]string) error) (*store, error) {
@@ -95,6 +105,9 @@ func readDeviceMetadata(dir string) (map[string]string, error) {
 }
 
 func bridgeStore(dir string) (*store, error) {
+	if err := rejectCodexDataDir(dir); err != nil {
+		return nil, newBridgeError("FORBIDDEN", "Use a separate PI-Desktop data directory")
+	}
 	resolved, err := resolveDataDir(dir)
 	if err != nil {
 		return nil, newBridgeError("INVALID_ARGUMENT", "Invalid companion data directory")
@@ -109,7 +122,7 @@ func bridgeStore(dir string) (*store, error) {
 		}
 	}
 	check := func(meta map[string]string) error {
-		if (meta["owner"] != "" && meta["deviceKind"] != desktopKind) || meta["connection"] != "" {
+		if meta["deviceKind"] == codexKind || (meta["owner"] != "" && meta["deviceKind"] != desktopKind) || meta["connection"] != "" {
 			return newBridgeError("FORBIDDEN", "Use a separate PI-Desktop data directory")
 		}
 		return nil
@@ -123,6 +136,36 @@ func bridgeStore(dir string) (*store, error) {
 		return nil, err
 	}
 	return openDeviceStore(resolved, check)
+}
+
+func deviceDirsOverlap(a, b string) bool { return inside(a, b) || inside(b, a) }
+
+func deviceDirHasKind(dir, kind string) bool {
+	for path := dir; ; path = filepath.Dir(path) {
+		if meta, err := readDeviceMetadata(path); err == nil && meta["deviceKind"] == kind {
+			return true
+		}
+		if filepath.Dir(path) == path {
+			return false
+		}
+	}
+}
+
+func rejectCodexDataDir(dir string) error {
+	path, err := resolveDataDir(dir)
+	if err != nil {
+		return err
+	}
+	if config, err := os.UserConfigDir(); err == nil {
+		codexDir, err := resolveDataDir(filepath.Join(config, "iAgent Codex"))
+		if err == nil && deviceDirsOverlap(codexDir, path) {
+			return errors.New("use a separate Codex device data directory")
+		}
+	}
+	if deviceDirHasKind(path, codexKind) {
+		return errors.New("use a separate Codex device data directory")
+	}
+	return nil
 }
 
 // Resolve existing ancestors as well as an existing data directory.
@@ -188,6 +231,10 @@ func savePrivateFile(path string, data []byte) error {
 }
 
 func saveFile(path string, data []byte, mode os.FileMode) error {
+	return saveFileReplacing(path, data, mode, os.Rename)
+}
+
+func saveFileReplacing(path string, data []byte, mode os.FileMode, replace func(string, string) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".iagent-*")
 	if err != nil {
 		return err
@@ -206,5 +253,5 @@ func saveFile(path string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return replace(f.Name(), path)
 }

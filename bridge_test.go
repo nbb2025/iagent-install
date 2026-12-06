@@ -675,6 +675,9 @@ func TestBridgeRPCNegotiationAndForwarding(t *testing.T) {
 		"command.decide", "ask_user", "media.upload.begin", "media.upload.chunk", "media.upload.finish", "media.upload.abort"} {
 		args := map[string]any{"id": op, "op": op, "chat": "chat-1", "text": "answer", "decision": "d1", "allow": true,
 			"name": "other", "expectedTurnId": "turn-1", "data": "YQ==", "offset": 42}
+		if op == "choose" {
+			args["providerId"], args["modelId"] = "desktop-provider", "desktop-model"
+		}
 		if op == "ask_user" {
 			args["answers"] = [][]string{{"yes", "alternative"}, nil, {}}
 		}
@@ -694,6 +697,9 @@ func TestBridgeRPCNegotiationAndForwarding(t *testing.T) {
 			t.Fatalf("legacy approval fields changed: %+v", params)
 		}
 		if op == "choose" {
+			if params["providerId"] != "desktop-provider" || params["model"] != "desktop-model" || params["modelId"] != "desktop-model" {
+				t.Fatalf("desktop model selection was not passed through: %+v", params)
+			}
 			bridgeTestWriteFrame(t, h.main, bridgeResult{Type: "result", ID: req.ID,
 				Error: newBridgeError("MODEL_NOT_CONFIGURED", "Configure a desktop model")})
 			p.expectCode(op, "MODEL_NOT_CONFIGURED")

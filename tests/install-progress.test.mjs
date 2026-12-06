@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -36,9 +36,10 @@ async function fixture(t, binary) {
   return { home, site, env }
 }
 
-function run(file, args, env) {
+function run(file, args, env, { cwd, input } = {}) {
   return new Promise(resolve => {
-    execFile(file, args, { env, timeout: 15000 }, (error, stdout, stderr) => resolve({ error, output: stdout + stderr }))
+    const child = execFile(file, args, { cwd, env, timeout: 15000 }, (error, stdout, stderr) => resolve({ error, output: stdout + stderr }))
+    if (input !== undefined) child.stdin.end(input)
   })
 }
 
@@ -193,6 +194,95 @@ test('PowerShell reports stages, fails checksum validation, and confines the met
     assert.match(interactive.output, /#+\s+100\.0%/)
     assert.match(interactive.output, /Package checksum mismatch/)
   }
+})
+
+test('Unix Codex installer accepts the workbench command and a key on stdin', { skip: windows }, async t => {
+  const { createHash } = await import('node:crypto')
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'iagent-codex-install-')))
+  const home = join(root, 'home')
+  const workspace = join(root, 'project with spaces')
+  await Promise.all([mkdir(home), mkdir(workspace)])
+  const asset = `agent-${process.platform}-${arch}`
+  const agent = `#!/bin/sh
+set -eu
+case "$2" in
+  enroll) printf '%s\\n' "$@"; IFS= read -r key; printf '%s\\n' "$key" ;;
+  run) [ -z "\${IAGENT_BIND_KEY:-}" ]; printf 'started\\n'; sleep 2 ;;
+  status) grep -qx started "$4/codex-device.log" && printf '%s\\n' '{"socket":"fixture"}' ;;
+  *) exit 1 ;;
+esac
+`
+  const hash = createHash('sha256').update(agent).digest('hex')
+  const server = createServer((req, res) => {
+    if (req.url === '/site-api/coding/sha256.txt') res.end(`${hash}  ${asset}\n`)
+    else if (req.url === `/install/${asset}`) res.end(agent)
+    else res.writeHead(404).end()
+  }).listen(0, '127.0.0.1')
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve))
+    await rm(root, { recursive: true, force: true })
+  })
+  await once(server, 'listening')
+  const site = 'http://127.0.0.1:' + server.address().port
+  const args = [installer('codex-install.sh'), site]
+  const env = { ...process.env, HOME: home, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: home }
+  const defaultData = process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'iAgent Codex') : join(home, 'iAgent Codex')
+
+  const generated = await run('sh', args, { ...env, IAGENT_CODING_CONTROL: '1', IAGENT_BIND_KEY: 'iac_fixture' }, { cwd: workspace })
+  const customData = join(root, 'custom data')
+  const piped = await run('sh', [...args, workspace, customData], { ...env, IAGENT_BIND_KEY: '' }, { cwd: home, input: 'iac_pipe\n' })
+  for (const [result, data, key] of [[generated, defaultData, 'iac_fixture'], [piped, customData, 'iac_pipe']]) {
+    assert.equal(result.error, null, result.output)
+    assert.deepEqual(result.output.trim().split('\n'), [
+      'codex', 'enroll', '--data', data, '--server', site, '--workspace', workspace, '--key-stdin', key, '{"socket":"fixture"}'
+    ])
+    assert.equal((await stat(data)).mode & 0o777, 0o700)
+  }
+})
+
+test('PowerShell Codex installer accepts the workbench command and piped keys', { skip: !powershell }, async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'iagent-codex-install-ps-')))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const workspace = join(home, 'project with spaces')
+  await mkdir(workspace)
+  const script = join(home, 'verify.ps1')
+  await writeFile(script, String.raw`
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $env:IAGENT_TEST_PROJECT
+$cache = Join-Path $env:LOCALAPPDATA 'iAgent\codex-cache'
+[void][IO.Directory]::CreateDirectory($cache)
+$payload = Join-Path $cache 'fixture'
+Set-Content -LiteralPath $payload -Value 'fixture'
+$checksum = (Get-FileHash -LiteralPath $payload).Hash.ToLowerInvariant()
+$binary = Join-Path $cache "$checksum.exe"
+Move-Item -LiteralPath $payload -Destination $binary
+function curl.exe {
+  if ($args[1] -ne 'https://ai.iagent.dev/site-api/coding/sha256.txt') { throw 'Unexpected download' }
+  Set-Content -LiteralPath $args[3] -Value "$checksum  agent-windows-arm64.exe"
+  $global:LASTEXITCODE = 0
+}
+function Invoke-CodexFixture {
+  $global:LASTEXITCODE = 0
+  if ($args[1] -eq 'enroll') {
+    if ($args[5] -ne 'https://ai.iagent.dev' -or $args[7] -ne (Get-Location).Path -or $args[8] -ne '--key-stdin') {
+      throw "Unexpected enrollment arguments: $args"
+    }
+    @($input) -join ''
+  } else { '{"socket":"fixture"}' }
+}
+function Start-Process { [PSCustomObject]@{ HasExited = $false } }
+Set-Alias -Name $binary -Value Invoke-CodexFixture
+& $env:IAGENT_TEST_INSTALLER -Site 'https://ai.iagent.dev' -ControlPlane -BindKey 'iac_fixture'
+'iac_', 'pipe' | & $env:IAGENT_TEST_INSTALLER -Server 'https://ai.iagent.dev/' -BindKey ''
+`)
+  const env = {
+    ...process.env, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
+    PROCESSOR_ARCHITECTURE: 'ARM64', PROCESSOR_ARCHITEW6432: '',
+    IAGENT_TEST_PROJECT: workspace, IAGENT_TEST_INSTALLER: installer('codex-install.ps1')
+  }
+  const result = await run(powershell, ['-NoProfile', '-NonInteractive', '-File', script], env)
+  assert.equal(result.error, null, result.output)
+  assert.deepEqual(result.output.trim().split(/\r?\n/), ['iac_fixture', '{"socket":"fixture"}', 'iac_pipe', '{"socket":"fixture"}'])
 })
 
 test('Unix installer uses CNB mirror without falling back to workbench on mismatch', { skip: windows }, async t => {

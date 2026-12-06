@@ -28,6 +28,12 @@ const accountTimeout = 22 * time.Second
 //go:embed install/uninstall.sh
 var uninstaller string
 
+//go:embed install/codex-install.sh
+var codexInstaller string
+
+//go:embed install/codex-install.ps1
+var codexInstallerWindows string
+
 //go:embed install/uninstall.ps1
 var uninstallerWindows string
 
@@ -155,6 +161,8 @@ func (h *hub) handler() http.Handler {
 	}
 	serveScript("/update.sh", h.updateScript())
 	serveScript("/update.ps1", h.updateScriptWindows())
+	serveScript("/install/codex-install.sh", codexInstaller)
+	serveScript("/install/codex-install.ps1", codexInstallerWindows)
 	serveScript("/install/relay-install.sh", relayInstaller)
 	serveScript("/install/relay-uninstall.sh", relayUninstaller)
 	serveScript("/install/relay-update.sh", relayUpdater)
