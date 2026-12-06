@@ -1,3 +1,5 @@
+//go:build !pi_desktop_bridge
+
 package main
 
 import (
@@ -18,7 +20,6 @@ import (
 	"log"
 	"math/big"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -27,8 +28,6 @@ import (
 	"syscall"
 	"time"
 )
-
-const accountTimeout = 22 * time.Second
 
 func lanIPs() []net.IP {
 	var ips []net.IP
@@ -93,31 +92,14 @@ func devCertificate(dir string, ips []net.IP) (tls.Certificate, error) {
 	}
 	return tls.X509KeyPair(bundle, bundle)
 }
-func serve(ctx context.Context, addr string, handler http.Handler, certificate *tls.Certificate, fail chan<- error) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	if certificate != nil {
-		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{*certificate}, MinVersion: tls.VersionTLS12})
-	}
-	srv := &http.Server{
-		Handler: handler, ReadHeaderTimeout: 8 * time.Second, IdleTimeout: 90 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx },
-	}
-	go func() { <-ctx.Done(); _ = srv.Close() }()
-	go func() {
-		if e := srv.Serve(ln); e != nil && !errors.Is(e, http.ErrServerClosed) {
-			fail <- e
-		}
-	}()
-	return nil
-}
 func run() error {
 	if len(os.Args) < 2 {
-		return errors.New("用法: iagent-browser dev | web | relay | enroll | agent | allow | uninstall")
+		return errors.New("用法: iagent-browser dev | web | relay | enroll | bridge | agent | allow | uninstall")
 	}
 	mode := os.Args[1]
+	if mode == "bridge" || mode == "version" || (mode == "enroll" && bridgeEnrollmentRequested(os.Args[2:])) {
+		return runBridgeCLI(mode, os.Args[2:])
+	}
 	switch mode {
 	case "relay":
 		return runRelayCLI(os.Args[2:])
@@ -127,7 +109,7 @@ func run() error {
 		return runInstallCLI(mode, os.Args[2:])
 	case "dev", "web", "agent", "enroll", "allow", "bound-port":
 	default:
-		return errors.New("可用命令: dev、web、relay、enroll、agent、allow、uninstall")
+		return errors.New("可用命令: dev、web、relay、enroll、bridge、agent、allow、uninstall")
 	}
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	configDir, _ := os.UserConfigDir()

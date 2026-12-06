@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/pion/webrtc/v4"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -44,6 +45,57 @@ func randomID(size int) string {
 	return b64.EncodeToString(b)
 }
 
+type messageAttachment struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	MIME string `json:"mime"`
+	Data string `json:"data"`
+}
+
+type rpc struct {
+	params               map[string]any
+	BridgeProtocol       *int                `json:"bridgeProtocol,omitempty"`
+	ClientCapabilities   []string            `json:"clientCapabilities,omitempty"`
+	RootID               string              `json:"rootId,omitempty"`
+	ExpectedTurnID       string              `json:"expectedTurnId,omitempty"`
+	Answers              [][]string          `json:"answers,omitempty"`
+	Attachments          []messageAttachment `json:"attachments,omitempty"`
+	receivedAt           int64
+	acceptedRoute        bool
+	Capabilities         map[string]any           `json:"capabilities"`
+	Run                  map[string]any           `json:"run"`
+	Project              string                   `json:"project"`
+	Path                 string                   `json:"path"`
+	Target               string                   `json:"target"`
+	Version              string                   `json:"version"`
+	Name                 string                   `json:"name"`
+	Command              string                   `json:"command"`
+	ScriptName           string                   `json:"scriptName"`
+	Force                bool                     `json:"force"`
+	Terminal             string                   `json:"terminal"`
+	Decision             string                   `json:"decision"`
+	Allow                bool                     `json:"allow"`
+	Rows                 int                      `json:"rows"`
+	Cols                 int                      `json:"cols"`
+	Offset               int64                    `json:"offset"`
+	Limit                int                      `json:"limit,omitempty"`
+	ID                   string                   `json:"id"`
+	Op                   string                   `json:"op"`
+	Token                string                   `json:"token"`
+	ActivateSocket       bool                     `json:"activateSocket"`
+	Stage                string                   `json:"stage"`
+	SDP                  string                   `json:"sdp"`
+	Negotiation          string                   `json:"negotiation"`
+	Candidate            *webrtc.ICECandidateInit `json:"candidate"`
+	Chat                 string                   `json:"chat"`
+	Subscription         string                   `json:"subscription"`
+	HistoryDigestVersion int                      `json:"digestVersion"`
+	Turn                 string                   `json:"turn"`
+	Text                 string                   `json:"text"`
+	Model                string                   `json:"model"`
+	Group                int64                    `json:"group"`
+	Before               int64                    `json:"before"`
+}
 type packet struct {
 	Installation *deviceInstallation `json:"installation,omitempty"`
 	RemoteRevoke bool                `json:"remoteRevoke,omitempty"`
@@ -77,7 +129,14 @@ func (s *socket) sendBoxLimit(peer string, data []byte, limit int) error {
 }
 
 func (s *socket) send(p packet) error {
-	b, err := json.Marshal(p)
+	var envelope any = p
+	if p.Kind == "agent" && p.Installation == nil {
+		envelope = struct {
+			packet
+			Installation *deviceInstallation `json:"installation"`
+		}{packet: p}
+	}
+	b, err := json.Marshal(envelope)
 	if err != nil {
 		return err
 	}

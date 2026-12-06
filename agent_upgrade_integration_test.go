@@ -1,3 +1,5 @@
+//go:build !pi_desktop_bridge
+
 package main
 
 import (

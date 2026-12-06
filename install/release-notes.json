@@ -1,5 +1,4 @@
 [
-  "生图链路全面对齐定制版 PI-Desktop：支持 Clash/Surge/Mihomo 等 TUN Fake-IP 代理环境（198.18.0.0/15 等）下的 HTTPS 图片下载，彻底修复「图片下载地址指向非公网网络」误拦截。",
-  "生图改用独立的「创意工坊」按组密钥，支持 31 分钟异步任务轮询预算、2 路并发保序生成、自动目录选模与 Grok 同组编辑模型匹配。",
-  "同步对齐 OpenAI Images（含 Sunburst）、Gemini 与 Grok 请求参数、参考图校验及 PNG/JPEG/WebP 严格格式检查。"
+  "新增 PI-Desktop 远程桥接子命令（bridge）与精简伴随进程构建（pi_desktop_bridge），支持认证本地 IPC、能力协商、历史摘要 v2、授权工作区文件/Git 沙箱与 512 KiB 加密分块媒体传输。",
+  "新增全 7 平台 iagent-bridge 伴随二进制及独立 SHA-256 发布清单，与独立版 iAgent-browser 目录、设备锁与本地端口完全隔离，互不干扰。"
 ]

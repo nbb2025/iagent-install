@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/gofrs/flock"
@@ -22,7 +23,13 @@ type store struct {
 	meta      map[string]string
 }
 
+var errDeviceStoreBusy = errors.New("这个目录已有本地客户端运行")
+
 func openStore(dir string) (*store, error) {
+	return openDeviceStore(dir, nil)
+}
+
+func openDeviceStore(dir string, check func(map[string]string) error) (*store, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -36,7 +43,7 @@ func openStore(dir string) (*store, error) {
 		return nil, err
 	}
 	if !ok {
-		return nil, errors.New("这个目录已有本地客户端运行")
+		return nil, errDeviceStoreBusy
 	}
 	success := false
 	defer func() {
@@ -44,6 +51,15 @@ func openStore(dir string) (*store, error) {
 			lock.Unlock()
 		}
 	}()
+	meta, err := readDeviceMetadata(dir)
+	if err != nil {
+		return nil, err
+	}
+	if check != nil {
+		if err := check(meta); err != nil {
+			return nil, err
+		}
+	}
 	file := filepath.Join(dir, "device.key")
 	raw, err := os.ReadFile(file)
 	if os.IsNotExist(err) {
@@ -61,6 +77,11 @@ func openStore(dir string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	success = true
+	return &store{identity: key, dir: dir, path: filepath.Join(dir, "sessions"), meta: meta, lock: lock}, nil
+}
+func readDeviceMetadata(dir string) (map[string]string, error) {
 	meta := map[string]string{}
 	data, err := os.ReadFile(filepath.Join(dir, "device.json"))
 	if err == nil {
@@ -70,9 +91,70 @@ func openStore(dir string) (*store, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	success = true
-	return &store{identity: key, dir: dir, path: filepath.Join(dir, "sessions"), meta: meta, lock: lock}, nil
+	return meta, nil
 }
+
+func bridgeStore(dir string) (*store, error) {
+	resolved, err := resolveDataDir(dir)
+	if err != nil {
+		return nil, newBridgeError("INVALID_ARGUMENT", "Invalid companion data directory")
+	}
+	if config, err := os.UserConfigDir(); err == nil {
+		standalone := filepath.Join(config, "iAgent Browser")
+		if physical, err := resolveDataDir(standalone); err == nil {
+			standalone = physical
+		}
+		if inside(standalone, resolved) {
+			return nil, newBridgeError("FORBIDDEN", "Use a separate PI-Desktop data directory")
+		}
+	}
+	check := func(meta map[string]string) error {
+		if (meta["owner"] != "" && meta["deviceKind"] != desktopKind) || meta["connection"] != "" {
+			return newBridgeError("FORBIDDEN", "Use a separate PI-Desktop data directory")
+		}
+		return nil
+	}
+	// Check a custom standalone directory before acquiring its device lock.
+	meta, err := readDeviceMetadata(resolved)
+	if err == nil {
+		err = check(meta)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return openDeviceStore(resolved, check)
+}
+
+// Resolve existing ancestors as well as an existing data directory.
+func resolveDataDir(dir string) (string, error) {
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	for path := absolute; ; path = filepath.Dir(path) {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			relative, err := filepath.Rel(path, absolute)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(resolved, relative), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(path) == path {
+			return "", err
+		}
+	}
+}
+
+func (s *store) deviceID() string {
+	return b64.EncodeToString(s.identity.PublicKey().Bytes())
+}
+
+func (s *store) deviceOwner() int64 {
+	owner, _ := strconv.ParseInt(s.get("owner"), 10, 64)
+	return owner
+}
+
 func (s *store) get(k string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

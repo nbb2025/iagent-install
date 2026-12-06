@@ -32,7 +32,7 @@ func terminalForTest(t *testing.T, pr project) (*workTerminal, context.Context, 
 func terminalTestPeer(t *testing.T, a *agent) *peer {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	p := &peer{a: a, ctx: ctx, cancel: cancel, id: randomID(16), active: "relay", user: 1, validated: time.Now(), events: make(chan workEvent, 64)}
+	p := &peer{a: a, port: standalonePeerPort(), ctx: ctx, cancel: cancel, id: randomID(16), active: "relay", user: 1, validated: time.Now(), events: make(chan workEvent, 64)}
 	a.mu.Lock()
 	if a.peers == nil {
 		a.peers = make(map[string]*peer)
@@ -478,6 +478,7 @@ func TestTerminalCloseInterruptsBlockedInput(t *testing.T) {
 }
 
 func TestTerminalRetainsFinalOutputAndExitCode(t *testing.T) {
+	t.Setenv("ZDOTDIR", t.TempDir())
 	w, pr := projectForTest(t)
 	a := &agent{ctx: t.Context(), projects: w}
 	t.Cleanup(a.closeTerminals)
@@ -551,6 +552,7 @@ func TestTerminalSupportsArrowKeyHistoryWithoutEnvShell(t *testing.T) {
 		t.Skip("POSIX shell selection test")
 	}
 	t.Setenv("SHELL", "")
+	t.Setenv("ZDOTDIR", t.TempDir())
 	w, pr := projectForTest(t)
 	p := workspacePeer(t, w)
 	id := randomID(27)
@@ -563,7 +565,8 @@ func TestTerminalSupportsArrowKeyHistoryWithoutEnvShell(t *testing.T) {
 			t.Fatalf("terminal.input: %v", err)
 		}
 	}
-	send("echo ARROW_HISTORY_OK\r")
+	// The PTY echoes typed input, so wait for output only the command can emit.
+	send("printf '%s%s\\n' 'ARROW_' 'HISTORY_OK'\r")
 	var out strings.Builder
 	var next int64
 	deadline := time.Now().Add(4 * time.Second)

@@ -353,37 +353,11 @@ func redeemBinding(ctx context.Context, identity *ecdh.PrivateKey, existing int6
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	path := "/api/device-keys/redeem"
-	if controlPlane {
-		path = controlCodingPath + "device-key/redeem"
-	}
-	channel, err := keysFor(identity, key[4:47], "enrollment", false)
-	if err != nil {
-		return nil, errors.New("安装 key 无效")
-	}
-	body, _ := json.Marshal(map[string]any{"device": b64.EncodeToString(identity.PublicKey().Bytes()), "owner": existing, "proof": b64.EncodeToString(channel.seal([]byte(key)))})
-	req, err := http.NewRequestWithContext(ctx, "POST", site+path, bytes.NewReader(body))
+	result, status, err := redeemDeviceKey(ctx, client, identity, existing, site, key, controlPlane)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("无法连接工作台: %w", err)
-	}
-	defer resp.Body.Close()
-	var result struct {
-		Owner    int64
-		Settings agentSettings
-		Error    string
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&result); err != nil {
-		return nil, errors.New("工作台返回的绑定信息无效")
-	}
-	if resp.StatusCode != 200 || result.Owner <= 0 {
+	if status != 200 || result.Owner <= 0 {
 		if result.Error != "" {
 			return nil, errors.New(result.Error)
 		}
@@ -401,4 +375,40 @@ func redeemBinding(ctx context.Context, identity *ecdh.PrivateKey, existing int6
 		return nil, errors.New("工作台返回的端口无效")
 	}
 	return &localBinding{owner: result.Owner, settings: result.Settings, identity: identity}, nil
+}
+
+type deviceKeyResponse struct {
+	Owner    int64
+	Settings agentSettings
+	Error    string
+}
+
+func redeemDeviceKey(ctx context.Context, client *http.Client, identity *ecdh.PrivateKey, owner int64, site, key string, controlPlane bool) (deviceKeyResponse, int, error) {
+	var result deviceKeyResponse
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	path := "/api/device-keys/redeem"
+	if controlPlane {
+		path = controlCodingPath + "device-key/redeem"
+	}
+	channel, err := keysFor(identity, key[4:47], "enrollment", false)
+	if err != nil {
+		return result, 0, errors.New("安装 key 无效")
+	}
+	body, _ := json.Marshal(map[string]any{"device": b64.EncodeToString(identity.PublicKey().Bytes()), "owner": owner, "proof": b64.EncodeToString(channel.seal([]byte(key)))})
+	req, err := http.NewRequestWithContext(ctx, "POST", site+path, bytes.NewReader(body))
+	if err != nil {
+		return result, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return result, 0, fmt.Errorf("无法连接工作台: %w", err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&result); err != nil {
+		return result, resp.StatusCode, errors.New("工作台返回的绑定信息无效")
+	}
+	return result, resp.StatusCode, nil
 }

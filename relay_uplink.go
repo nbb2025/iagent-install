@@ -190,7 +190,7 @@ func (a *agent) recordRelayOutcome(id string, connected, ended time.Time) {
 	a.relayCooldown[id] = state
 }
 
-func (a *agent) relayUplink(previous *string) error {
+func (a *agent) relayUplink(previous *string, port uplinkPort) error {
 	ctx, done := context.WithTimeout(a.ctx, 8*time.Second)
 	candidates, err := a.relayCandidates(ctx, *previous)
 	done()
@@ -206,7 +206,11 @@ func (a *agent) relayUplink(previous *string) error {
 			return a.ctx.Err()
 		}
 		var connected time.Time
-		err = a.uplinkTo(c.address, c.client, func() {
+		candidatePort := port
+		if port.ready != nil {
+			candidatePort.ready = func(string) { port.ready(c.id) }
+		}
+		err = a.uplinkTo(c.address, c.client, candidatePort, func() {
 			connected = time.Now()
 			*previous = c.id
 		})

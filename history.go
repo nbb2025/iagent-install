@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 const historyUpdateInterval = 35 * time.Millisecond
@@ -79,16 +81,79 @@ type historyMessageUpdate struct {
 }
 
 type historyUpdate struct {
-	Event        string                 `json:"event"`
-	Subscription string                 `json:"subscription"`
-	Revision     int                    `json:"revision"`
-	Digest       string                 `json:"digest,omitempty"`
-	Messages     []historyMessageUpdate `json:"messages,omitempty"`
-	Removed      []int64                `json:"removed,omitempty"`
-	Approvals    *[]proposal            `json:"approvals,omitempty"`
-	Project      *string                `json:"project,omitempty"`
-	Busy         *bool                  `json:"busy,omitempty"`
-	More         *bool                  `json:"more,omitempty"`
+	DigestVersion int                    `json:"digestVersion,omitempty"`
+	Event         string                 `json:"event"`
+	Subscription  string                 `json:"subscription"`
+	Revision      int                    `json:"revision"`
+	Digest        string                 `json:"digest,omitempty"`
+	Messages      []historyMessageUpdate `json:"messages,omitempty"`
+	Removed       []int64                `json:"removed,omitempty"`
+	Approvals     *[]proposal            `json:"approvals,omitempty"`
+	Project       *string                `json:"project,omitempty"`
+	Busy          *bool                  `json:"busy,omitempty"`
+	More          *bool                  `json:"more,omitempty"`
+}
+
+// The desktop can attach question or tool details to an approval. Preserve
+// them on the wire while hashing the same fields as standalone history.
+func (approval proposal) EncodeMsgpack(encoder *msgpack.Encoder) error {
+	if approval.bridgeFields != "" {
+		fields, err := decodeBridgeValue(json.RawMessage(approval.bridgeFields))
+		if err != nil {
+			return err
+		}
+		return encoder.Encode(fields)
+	}
+	type plainProposal proposal
+	return encoder.Encode(plainProposal(approval))
+}
+
+func bridgeHistoryPage(raw json.RawMessage) (historySnapshot, error) {
+	var envelope struct{ History json.RawMessage }
+	if err := decodeBridgeObject(raw, &envelope); err != nil {
+		return historySnapshot{}, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop history")
+	}
+	if len(envelope.History) > 0 {
+		raw = envelope.History
+	}
+	var page struct {
+		DigestVersion int
+		Messages      []historyMessage
+		Approvals     []json.RawMessage
+		Project       string
+		Busy          bool
+		More          bool
+	}
+	if decodeBridgeObject(raw, &page) != nil || page.Messages == nil || (page.DigestVersion != 0 && page.DigestVersion != 2) {
+		return historySnapshot{}, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop history")
+	}
+	result := historySnapshot{DigestVersion: 2, Messages: page.Messages, Approvals: make([]proposal, 0, len(page.Approvals)),
+		Project: page.Project, Busy: page.Busy, More: page.More}
+	var prior int64 = -1
+	for _, message := range result.Messages {
+		if message.Seq <= prior {
+			return historySnapshot{}, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop history sequence")
+		}
+		prior = message.Seq
+	}
+	for _, raw := range page.Approvals {
+		var digestFields struct{ ID, Command, Directory string }
+		if err := decodeBridgeObject(raw, &digestFields); err != nil {
+			return historySnapshot{}, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop history approval")
+		}
+		approval := proposal{ID: digestFields.ID, Command: digestFields.Command, Directory: digestFields.Directory}
+		fields, err := decodeBridgeValue(raw)
+		if err != nil {
+			return historySnapshot{}, err
+		}
+		canonical, err := json.Marshal(fields)
+		if err != nil {
+			return historySnapshot{}, err
+		}
+		approval.bridgeFields = string(canonical)
+		result.Approvals = append(result.Approvals, approval)
+	}
+	return result, nil
 }
 
 // Length-prefixed UTF-8 fields keep the browser and agent independent of JSON encoding.
@@ -313,12 +378,15 @@ func (p *peer) sendHistoryUpdate() {
 		p.resetHistoryWatch(route, view)
 		return
 	}
-	next, err := p.a.historySnapshot(p.ctx, view.chat, 0)
+	next, err := p.port.history(p, view.chat)
 	if err != nil {
 		p.resetHistoryWatch(route, view)
 		return
 	}
 	update, changed := view.update(next)
+	if p.port.bridge {
+		update.DigestVersion = 2
+	}
 	if !changed {
 		return
 	}
@@ -349,7 +417,11 @@ func (p *peer) resetHistoryWatch(route string, view *historyWatch) {
 	}
 	p.history = nil
 	p.mu.Unlock()
-	if err := p.send(route, map[string]string{"event": "history.reset", "subscription": view.subscription}); err != nil {
+	reset := map[string]any{"event": "history.reset", "subscription": view.subscription}
+	if p.port.bridge {
+		reset["digestVersion"] = 2
+	}
+	if err := p.send(route, reset); err != nil {
 		p.disconnectHistoryPeer()
 	}
 }

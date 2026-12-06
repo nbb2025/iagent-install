@@ -1,0 +1,55 @@
+{
+  "version": "0.2.4",
+  "tag": "v0.2.4",
+  "assets": [
+    {
+      "platform": "darwin",
+      "arch": "arm64",
+      "filename": "iagent-bridge-darwin-arm64",
+      "size": 10671634,
+      "sha256": "2584a04b77b07ba484d68b8af53752532f4983e2e9762314189e45471d494700"
+    },
+    {
+      "platform": "darwin",
+      "arch": "amd64",
+      "filename": "iagent-bridge-darwin-amd64",
+      "size": 11359072,
+      "sha256": "8444cbd3ef957d3c92db2ba4bd24be84a968cd1fa30eec57c4a9ed2b9fb06c4a"
+    },
+    {
+      "platform": "windows",
+      "arch": "amd64",
+      "filename": "iagent-bridge-windows-amd64.exe",
+      "size": 11380736,
+      "sha256": "e90bbf1a073c38974bf2e4a145452c597e427f3dcd87cafac1d87a7f1358425f"
+    },
+    {
+      "platform": "windows",
+      "arch": "arm64",
+      "filename": "iagent-bridge-windows-arm64.exe",
+      "size": 10461184,
+      "sha256": "a034e4bd467b4f058c81ea913c43e0beadb4c72100f8c3c247449f9b45d4f436"
+    },
+    {
+      "platform": "windows",
+      "arch": "386",
+      "filename": "iagent-bridge-windows-386.exe",
+      "size": 10826752,
+      "sha256": "34cfef3472e6279806739a87a431b9cd03cae8a102ea373570c97f076196b8ae"
+    },
+    {
+      "platform": "linux",
+      "arch": "amd64",
+      "filename": "iagent-bridge-linux-amd64",
+      "size": 11120824,
+      "sha256": "92b6edbc12d74403bc14a912085ca8af68e45ffd8c2e4fae146009b4774fd142"
+    },
+    {
+      "platform": "linux",
+      "arch": "arm64",
+      "filename": "iagent-bridge-linux-arm64",
+      "size": 10420408,
+      "sha256": "d1fb935ec5f87292cc6e7d8bf2a5e26ae988aec3b85278d22dd260985c3a5bab"
+    }
+  ]
+}

@@ -1,0 +1,681 @@
+{
+  "version": 1,
+  "capabilities": [
+    "sessions.list",
+    "sessions.organize",
+    "history.v2",
+    "turn.send",
+    "turn.queue",
+    "turn.steer",
+    "turn.stop",
+    "approval.tool",
+    "approval.ask",
+    "workspace.roots",
+    "files.read",
+    "files.write",
+    "git.review",
+    "git.write",
+    "media.generated",
+    "media.upload",
+    "model.desktop-config"
+  ],
+  "errorCodes": [
+    "INVALID_ARGUMENT",
+    "NOT_FOUND",
+    "FORBIDDEN",
+    "CONFLICT",
+    "BUSY",
+    "UNSUPPORTED",
+    "STALE",
+    "DESKTOP_UNAVAILABLE",
+    "MODEL_NOT_CONFIGURED"
+  ],
+  "framing": {
+    "prefixBytes": 4,
+    "byteOrder": "big-endian",
+    "encoding": "UTF-8 JSON",
+    "maxFrameBytes": 4194304,
+    "helloDeadlineMs": 5000,
+    "transports": {
+      "darwin": "unix",
+      "linux": "unix",
+      "windows": "tcp"
+    },
+    "bootstrap": "A single JSON line on stdin. Keep stdin open until the companion should exit.",
+    "shutdown": "EOF, IPC disconnect, or shutdown stops the process. Shutdown replies with a null value before closing."
+  },
+  "enroll": {
+    "arguments": [
+      "enroll",
+      "--data",
+      "<desktop-data-directory>",
+      "--pi-desktop",
+      "--server",
+      "https://ai.iagent.dev"
+    ],
+    "identity": {
+      "type": "identity",
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "bridgeVersion": "1.2.3"
+    },
+    "stdin": {
+      "key": "iac_<43-character-public-key>.<32-character-secret>",
+      "owner": "42",
+      "server": "https://ai.iagent.dev"
+    },
+    "enrolled": {
+      "type": "enrolled",
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "owner": 42,
+      "bridgeVersion": "1.2.3"
+    },
+    "error": {
+      "type": "error",
+      "code": "FORBIDDEN",
+      "message": "The control plane refused the device binding"
+    }
+  },
+  "ipc": {
+    "bootstrap": {
+      "transport": "unix",
+      "address": "/tmp/pi-desktop.sock",
+      "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "generation": "generation-1",
+      "ownerId": 42,
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "server": "https://ai.iagent.dev"
+    },
+    "hello": {
+      "type": "hello",
+      "ipcMin": 1,
+      "ipcMax": 1,
+      "authorization": "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "generation": "generation-1",
+      "ownerId": 42,
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "bridgeVersion": "1.2.3"
+    },
+    "helloOk": {
+      "type": "hello.ok",
+      "ipcVersion": 1,
+      "capabilities": [
+        "sessions.list",
+        "sessions.organize",
+        "history.v2",
+        "turn.send",
+        "turn.queue",
+        "turn.steer",
+        "turn.stop",
+        "approval.tool",
+        "approval.ask",
+        "workspace.roots",
+        "files.read",
+        "files.write",
+        "git.review",
+        "git.write",
+        "media.generated",
+        "media.upload",
+        "model.desktop-config"
+      ]
+    },
+    "request": {
+      "type": "request",
+      "id": "1",
+      "generation": "generation-1",
+      "peer": {
+        "ownerId": 42,
+        "peerId": "browser-1"
+      },
+      "op": "state",
+      "params": {}
+    },
+    "result": {
+      "type": "result",
+      "id": "1",
+      "value": {
+        "chats": []
+      }
+    },
+    "error": {
+      "type": "result",
+      "id": "1",
+      "error": {
+        "code": "MODEL_NOT_CONFIGURED",
+        "message": "Configure a desktop model"
+      }
+    },
+    "event": {
+      "type": "event",
+      "generation": "generation-1",
+      "stream": "peer:browser-1",
+      "seq": 1,
+      "event": "history.changed",
+      "value": {
+        "chat": "chat-1"
+      }
+    },
+    "streams": {
+      "device": "Broadcast to authorized peers for this owner.",
+      "peer:<peerId>": "Deliver to this Relay peer only.",
+      "sequence": "Positive and increasing per stream and generation. Duplicate and older frames are discarded. A gap triggers invalidation.",
+      "events": [
+        "state.changed",
+        "session.activity",
+        "fs",
+        "history.changed",
+        "history.update",
+        "history.reset",
+        "turn.timing",
+        "command.receipt",
+        "approval.receipt",
+        "ask_user",
+        "chat.delta",
+        "invalidate"
+      ]
+    },
+    "shutdown": {
+      "type": "request",
+      "id": "stop-1",
+      "generation": "generation-1",
+      "op": "shutdown",
+      "params": null
+    },
+    "shutdownResult": {
+      "type": "result",
+      "id": "stop-1",
+      "value": null
+    },
+    "workspaceResolveRoot": {
+      "type": "request",
+      "id": "2",
+      "generation": "generation-1",
+      "peer": {
+        "ownerId": 42,
+        "peerId": "browser-1"
+      },
+      "op": "workspace.resolveRoot",
+      "params": {
+        "project": "project-1",
+        "rootId": "root-1",
+        "access": "git-write"
+      }
+    },
+    "workspaceResolveRootResult": {
+      "type": "result",
+      "id": "2",
+      "value": {
+        "rootPath": "/absolute/canonical/project",
+        "rootId": "root-1",
+        "revision": 7,
+        "generation": "generation-1"
+      }
+    },
+    "workspaceAccess": {
+      "files.list": "read",
+      "files.read": "read",
+      "files.write": "write",
+      "files.mkdir": "write",
+      "files.rename": "write",
+      "files.remove": "write",
+      "git.status": "git-read",
+      "git.diff": "git-read",
+      "git.branches": "git-read",
+      "git.stage": "git-write",
+      "git.unstage": "git-write",
+      "git.commit": "git-write"
+    },
+    "historyWatch": {
+      "type": "request",
+      "id": "3",
+      "generation": "generation-1",
+      "peer": {
+        "ownerId": 42,
+        "peerId": "browser-1"
+      },
+      "op": "history.watch",
+      "params": {
+        "chat": "chat-1",
+        "subscription": "sub-1",
+        "digestVersion": 2
+      }
+    },
+    "historyWatchResult": {
+      "type": "result",
+      "id": "3",
+      "value": {
+        "history": {
+          "digestVersion": 2,
+          "project": "project-1",
+          "busy": false,
+          "more": false,
+          "messages": [
+            {
+              "seq": 10,
+              "id": "message-1",
+              "role": "assistant",
+              "text": "Hello",
+              "source": {
+                "model": "desktop-model",
+                "groupId": "123",
+                "durationMs": 25
+              }
+            }
+          ],
+          "approvals": []
+        }
+      }
+    },
+    "historyPage": {
+      "type": "request",
+      "id": "4",
+      "generation": "generation-1",
+      "peer": {
+        "ownerId": 42,
+        "peerId": "browser-1"
+      },
+      "op": "history.page",
+      "params": {
+        "chat": "chat-1",
+        "before": 10,
+        "digestVersion": 2
+      }
+    },
+    "historyRefresh": {
+      "type": "request",
+      "id": "5",
+      "generation": "generation-1",
+      "peer": {
+        "ownerId": 42,
+        "peerId": "browser-1"
+      },
+      "op": "history.page",
+      "params": {
+        "chat": "chat-1",
+        "before": 0,
+        "digestVersion": 2
+      }
+    },
+    "historyCheck": {
+      "type": "request",
+      "id": "6",
+      "generation": "generation-1",
+      "peer": {
+        "ownerId": 42,
+        "peerId": "browser-1"
+      },
+      "op": "history.check",
+      "params": {
+        "chat": "chat-1",
+        "subscription": "sub-1",
+        "digestVersion": 2
+      }
+    },
+    "historyCheckResult": {
+      "type": "result",
+      "id": "6",
+      "value": {
+        "reset": false
+      }
+    },
+    "historyStreaming": "Send history.changed on message or approval changes. The companion fetches before=0 and computes incremental v2 patches. A history.reset event clears a watch.",
+    "workspaceRules": {
+      "rootPath": "Absolute and canonical. Used once by the companion and kept off the Web wire.",
+      "revision": "Opaque Main-issued root revision.",
+      "rootId": "When the Web supplies rootId, Main must return the same ID.",
+      "gitAuthor": "Git commits use user.name and user.email from the repository configuration."
+    }
+  },
+  "stdout": {
+    "ready": {
+      "type": "ready",
+      "generation": "generation-1",
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "relay": "relay-1",
+      "bridgeVersion": "1.2.3",
+      "capabilities": [
+        "sessions.list",
+        "sessions.organize",
+        "history.v2",
+        "turn.send",
+        "turn.queue",
+        "turn.steer",
+        "turn.stop",
+        "approval.tool",
+        "approval.ask",
+        "workspace.roots",
+        "files.read",
+        "files.write",
+        "git.review",
+        "git.write",
+        "media.generated",
+        "media.upload",
+        "model.desktop-config"
+      ]
+    },
+    "status": {
+      "type": "status",
+      "generation": "generation-1",
+      "state": "reconnecting",
+      "relay": "relay-1",
+      "peers": 0,
+      "detail": "Relay connection interrupted"
+    },
+    "states": [
+      "connecting",
+      "ready",
+      "reconnecting",
+      "stopped"
+    ],
+    "revoked": {
+      "type": "revoked",
+      "generation": "generation-1",
+      "deviceId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "reason": "Device binding was revoked"
+    },
+    "error": {
+      "type": "error",
+      "generation": "generation-1",
+      "code": "DESKTOP_UNAVAILABLE",
+      "message": "PI-Desktop did not authenticate the IPC connection"
+    },
+    "ordering": "One ready line after the first Relay registration. Status reports every connect and reconnect, followed by stopped at teardown."
+  },
+  "web": {
+    "encoding": "Flat MessagePack RPCs inside the existing authenticated encrypted workspace channel.",
+    "authorize": {
+      "id": "auth",
+      "op": "authorize",
+      "token": "<account-token>",
+      "activateSocket": true,
+      "bridgeProtocol": 1,
+      "clientCapabilities": [
+        "sessions.list",
+        "sessions.organize",
+        "history.v2",
+        "turn.send",
+        "turn.queue",
+        "turn.steer",
+        "turn.stop",
+        "approval.tool",
+        "approval.ask",
+        "workspace.roots",
+        "files.read",
+        "files.write",
+        "git.review",
+        "git.write",
+        "media.generated",
+        "media.upload",
+        "model.desktop-config"
+      ]
+    },
+    "authorized": {
+      "id": "auth",
+      "value": {
+        "id": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "name": "PI-Desktop",
+        "parallelRTC": 1,
+        "route": "relay",
+        "deviceKind": "pi-desktop",
+        "engine": "pi-desktop",
+        "bridgeProtocol": 1,
+        "bridgeVersion": "1.2.3",
+        "capabilities": [
+          "sessions.list",
+          "sessions.organize",
+          "history.v2",
+          "turn.send",
+          "turn.queue",
+          "turn.steer",
+          "turn.stop",
+          "approval.tool",
+          "approval.ask",
+          "workspace.roots",
+          "files.read",
+          "files.write",
+          "git.review",
+          "git.write",
+          "media.generated",
+          "media.upload",
+          "model.desktop-config"
+        ],
+        "modelMode": "desktop-config"
+      }
+    },
+    "state": {
+      "id": "state",
+      "value": {
+        "deviceKind": "pi-desktop",
+        "engine": "pi-desktop",
+        "bridgeProtocol": 1,
+        "bridgeVersion": "1.2.3",
+        "capabilities": [
+          "sessions.list",
+          "sessions.organize",
+          "history.v2",
+          "turn.send",
+          "turn.queue",
+          "turn.steer",
+          "turn.stop",
+          "approval.tool",
+          "approval.ask",
+          "workspace.roots",
+          "files.read",
+          "files.write",
+          "git.review",
+          "git.write",
+          "media.generated",
+          "media.upload",
+          "model.desktop-config"
+        ],
+        "modelMode": "desktop-config",
+        "chats": [],
+        "historyIntegrity": 2,
+        "historyUpdates": true
+      }
+    },
+    "unsupportedProtocol": {
+      "id": "auth",
+      "error": {
+        "code": "UNSUPPORTED",
+        "message": "The companion supports bridge protocol 1",
+        "bridgeProtocol": 1,
+        "bridgeVersion": "1.2.3"
+      }
+    },
+    "historyWatch": {
+      "id": "watch",
+      "value": {
+        "subscription": "sub-1",
+        "history": {
+          "digestVersion": 2,
+          "project": "project-1",
+          "busy": false,
+          "more": false,
+          "messages": [
+            {
+              "seq": 10,
+              "id": "message-1",
+              "role": "assistant",
+              "text": "Hello",
+              "source": {
+                "model": "desktop-model",
+                "groupId": "123",
+                "durationMs": 25
+              }
+            }
+          ],
+          "approvals": []
+        },
+        "digest": "a76ba0dc21b73e022f4ddc79e0062b6c10cab5da6b51b29c8aa7ac7b61e4b518"
+      }
+    },
+    "historyPage": {
+      "id": "page",
+      "value": {
+        "history": {
+          "digestVersion": 2,
+          "project": "project-1",
+          "busy": false,
+          "more": false,
+          "messages": [
+            {
+              "seq": 10,
+              "id": "message-1",
+              "role": "assistant",
+              "text": "Hello",
+              "source": {
+                "model": "desktop-model",
+                "groupId": "123",
+                "durationMs": 25
+              }
+            }
+          ],
+          "approvals": []
+        },
+        "digest": "a76ba0dc21b73e022f4ddc79e0062b6c10cab5da6b51b29c8aa7ac7b61e4b518"
+      }
+    },
+    "historyCheck": {
+      "id": "check",
+      "value": {
+        "subscription": "sub-1",
+        "revision": 0,
+        "digest": "a76ba0dc21b73e022f4ddc79e0062b6c10cab5da6b51b29c8aa7ac7b61e4b518",
+        "digestVersion": 2
+      }
+    },
+    "historyReset": {
+      "event": "history.reset",
+      "subscription": "sub-1",
+      "digestVersion": 2
+    },
+    "commandDecide": {
+      "id": "decide",
+      "op": "command.decide",
+      "chat": "chat-1",
+      "decision": "decision-1",
+      "allow": true
+    },
+    "askUser": {
+      "id": "answers",
+      "op": "ask_user",
+      "chat": "chat-1",
+      "decision": "decision-2",
+      "allow": true,
+      "answers": [
+        [
+          "one",
+          "two"
+        ],
+        null,
+        []
+      ]
+    },
+    "choose": {
+      "id": "model",
+      "op": "choose",
+      "chat": "chat-1",
+      "modelMode": "desktop-config"
+    },
+    "steer": {
+      "id": "steer",
+      "op": "session.steer",
+      "chat": "chat-1",
+      "expectedTurnId": "turn-1",
+      "text": "Use the existing tests"
+    },
+    "generatedImage": {
+      "id": "image",
+      "op": "chat.generatedImage",
+      "chat": "chat-1",
+      "path": "media-1",
+      "offset": 0,
+      "limit": 524288
+    },
+    "generatedImageResult": {
+      "id": "image",
+      "value": {
+        "name": "image.png",
+        "mimeType": "image/png",
+        "bytes": 3,
+        "data": "AQID",
+        "offset": 0,
+        "chunkBytes": 3,
+        "eof": true,
+        "previewUrl": ""
+      }
+    },
+    "imageMaxChunkBytes": 524288,
+    "imageMaxBytes": 16777216,
+    "uploadOperations": [
+      "media.upload.begin",
+      "media.upload.chunk",
+      "media.upload.finish",
+      "media.upload.abort"
+    ],
+    "forwardedOperations": [
+      "state",
+      "projects",
+      "workspace-roots",
+      "sessions.list",
+      "sessions.create",
+      "sessions.rename",
+      "sessions.archive",
+      "sessions.restore",
+      "sessions.delete",
+      "history.watch",
+      "history.page",
+      "history.check",
+      "send",
+      "choose",
+      "session.queue",
+      "session.steer",
+      "chat.stop",
+      "command.decide",
+      "ask_user",
+      "chat.generatedImage",
+      "media.upload.begin",
+      "media.upload.chunk",
+      "media.upload.finish",
+      "media.upload.abort"
+    ]
+  },
+  "relay": {
+    "registration": {
+      "kind": "agent",
+      "device": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "owner": 42,
+      "name": "PI-Desktop",
+      "remoteRevoke": true,
+      "installation": null
+    },
+    "revoked": {
+      "kind": "revoked"
+    }
+  },
+  "release": {
+    "artifactPattern": "iagent-bridge-<platform>-<arch>[.exe]",
+    "manifest": "iagent-bridge-manifest.json",
+    "manifestFields": [
+      "version",
+      "tag",
+      "assets"
+    ],
+    "assetFields": [
+      "platform",
+      "arch",
+      "filename",
+      "size",
+      "sha256"
+    ],
+    "targets": [
+      "darwin/arm64",
+      "darwin/amd64",
+      "windows/amd64",
+      "windows/arm64",
+      "windows/386",
+      "linux/amd64",
+      "linux/arm64"
+    ]
+  }
+}

@@ -5,12 +5,14 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/subtle"
-	"embed"
+	"crypto/tls"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -21,8 +23,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-//go:embed all:public
-var assets embed.FS
+const accountTimeout = 22 * time.Second
 
 //go:embed install/uninstall.sh
 var uninstaller string
@@ -38,6 +39,27 @@ var relayUninstaller string
 
 //go:embed install/relay-update.sh
 var relayUpdater string
+
+func serve(ctx context.Context, addr string, handler http.Handler, certificate *tls.Certificate, fail chan<- error) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	if certificate != nil {
+		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{*certificate}, MinVersion: tls.VersionTLS12})
+	}
+	srv := &http.Server{
+		Handler: handler, ReadHeaderTimeout: 8 * time.Second, IdleTimeout: 90 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	go func() { <-ctx.Done(); _ = srv.Close() }()
+	go func() {
+		if e := srv.Serve(ln); e != nil && !errors.Is(e, http.ErrServerClosed) {
+			fail <- e
+		}
+	}()
+	return nil
+}
 
 type deviceInfo struct {
 	ID   string `json:"id"`

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/fsnotify/fsnotify"
@@ -24,6 +25,21 @@ import (
 )
 
 const maxFileSize = 2 << 20
+
+var (
+	errFileConflict = errors.New("工作区条目已发生变化")
+	errFileText     = errors.New("工作区文件不是可编辑的文本")
+)
+
+type fileConflictError struct{ message string }
+
+func (e *fileConflictError) Error() string { return e.message }
+func (e *fileConflictError) Unwrap() error { return errFileConflict }
+
+type fileTextError struct{ message string }
+
+func (e *fileTextError) Error() string { return e.message }
+func (e *fileTextError) Unwrap() error { return errFileText }
 
 type projectWorktree struct {
 	ParentProject string `json:"parentProject"`
@@ -325,6 +341,108 @@ func relPath(s string) (string, error) {
 	}
 	return filepath.Localize(s)
 }
+func bridgeRelativePath(path string) (string, error) {
+	for part := range strings.SplitSeq(path, "/") {
+		folded := strings.Map(func(char rune) rune {
+			if unicode.Is(unicode.Cf, char) {
+				return -1
+			}
+			return unicode.ToLower(char)
+		}, part)
+		folded = strings.TrimRight(folded, ". ")
+		if folded == ".git" || (runtime.GOOS == "windows" && strings.HasPrefix(folded, "git~")) {
+			return "", newBridgeError("FORBIDDEN", "Git internals cannot be accessed as workspace files")
+		}
+	}
+	name, err := relPath(path)
+	if err != nil {
+		return "", newBridgeError("INVALID_ARGUMENT", "Invalid project-relative path")
+	}
+	return name, nil
+}
+
+// Resolve workspace links through the rooted handle. Validation runs again
+// after every link so an in-root alias cannot expose Git metadata.
+func bridgeWorkspacePath(root *os.Root, path string, keepFinalLink bool) (string, error) {
+	name, err := bridgeRelativePath(path)
+	if err != nil {
+		return "", err
+	}
+	gitDirs := bridgeWorkspaceGitDirs(root)
+	var finalLink string
+	for range 16 {
+		if bridgeGitPathContains(gitDirs, name) {
+			return "", newBridgeError("FORBIDDEN", "Git internals cannot be accessed as workspace files")
+		}
+		resolved, link, err := bridgeResolveLink(root, name)
+		if err != nil {
+			return "", err
+		}
+		if link == "" {
+			if finalLink != "" {
+				return finalLink, nil
+			}
+			return resolved, nil
+		}
+		if keepFinalLink && finalLink == "" && link == name {
+			finalLink = name
+		}
+		name = resolved
+	}
+	return "", newBridgeError("FORBIDDEN", "The workspace path contains too many filesystem links")
+}
+
+func bridgeResolveLink(root *os.Root, name string) (resolved, link string, err error) {
+	current := "."
+	parts := strings.Split(filepath.ToSlash(name), "/")
+	for i, part := range parts {
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return name, "", nil
+		}
+		if err != nil {
+			return "", "", bridgeFileError(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := root.Readlink(current)
+			if err != nil || filepath.IsAbs(target) || filepath.VolumeName(target) != "" {
+				return "", "", newBridgeError("FORBIDDEN", "The link leaves the authorized workspace")
+			}
+			target = filepath.Join(filepath.Dir(current), target)
+			if !filepath.IsLocal(target) {
+				return "", "", newBridgeError("FORBIDDEN", "The link leaves the authorized workspace")
+			}
+			rest := filepath.Join(parts[i+1:]...)
+			resolved, err := bridgeRelativePath(filepath.ToSlash(target))
+			if err == nil {
+				resolved, err = bridgeRelativePath(filepath.ToSlash(filepath.Join(resolved, rest)))
+			}
+			return resolved, current, err
+		}
+		if info.Mode()&os.ModeIrregular != 0 {
+			return "", "", newBridgeError("FORBIDDEN", "The workspace path is irregular")
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return "", "", newBridgeError("INVALID_ARGUMENT", "A parent path is not a directory")
+		}
+	}
+	return name, "", nil
+}
+
+// Git must use its real metadata directories, including while it loads config.
+func bridgeCheckGitPath(root *os.Root, name string) error {
+	current := "."
+	for part := range strings.SplitSeq(filepath.ToSlash(name), "/") {
+		current = filepath.Join(current, part)
+		info, err := root.Lstat(current)
+		if err != nil || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+			return bridgeGitDenied()
+		}
+	}
+	return nil
+}
+
 func singleName(s string) (string, error) {
 	p, e := relPath(s)
 	if e != nil || p == "." || filepath.Base(p) != p {
@@ -374,7 +492,7 @@ func fileContents(root *os.Root, name string) (fileText, error) {
 		return fileText{}, err
 	}
 	if !i.Mode().IsRegular() || i.Size() > maxFileSize {
-		return fileText{}, errors.New("仅支持不超过 2 MiB 的普通文本文件")
+		return fileText{}, &fileTextError{"仅支持不超过 2 MiB 的普通文本文件"}
 	}
 	f, err := root.Open(name)
 	if err != nil {
@@ -386,7 +504,7 @@ func fileContents(root *os.Root, name string) (fileText, error) {
 		return fileText{}, err
 	}
 	if len(b) > maxFileSize || !utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 {
-		return fileText{}, errors.New("文件不是可编辑的 UTF-8 文本")
+		return fileText{}, &fileTextError{"文件不是可编辑的 UTF-8 文本"}
 	}
 	return fileText{string(b), digest(b)}, nil
 }
@@ -550,6 +668,10 @@ func (w *workspaces) files(p project, op, path, text, version, target string) (a
 		return nil, err
 	}
 	defer root.Close()
+	return w.filesAtRoot(p, root, op, name, text, version, target)
+}
+
+func (w *workspaces) filesAtRoot(p project, root *os.Root, op, name, text, version, target string) (any, error) {
 	switch op {
 	case "files.list":
 		return w.listDir(p, root, name)
@@ -576,8 +698,8 @@ func (w *workspaces) files(p project, op, path, text, version, target string) (a
 		if err != nil || dest == "." {
 			return nil, errors.New("目标名称无效")
 		}
-		if _, err = root.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
-			return nil, errors.New("目标已存在或无法访问")
+		if _, err := root.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+			return nil, &fileConflictError{"目标已存在或无法访问"}
 		}
 		return nil, root.Rename(name, dest)
 	case "files.remove":
@@ -590,14 +712,14 @@ func (w *workspaces) files(p project, op, path, text, version, target string) (a
 		info, statErr := root.Lstat(name)
 		if version == "new" {
 			if !errors.Is(statErr, os.ErrNotExist) {
-				return nil, errors.New("文件已存在或无法访问")
+				return nil, &fileConflictError{"文件已存在或无法访问"}
 			}
 		} else {
 			if statErr != nil {
 				return nil, statErr
 			}
 			if !info.Mode().IsRegular() {
-				return nil, errors.New("请选择普通文件")
+				return nil, &fileTextError{"请选择普通文件"}
 			}
 			old, err := fileContents(root, name)
 			if err != nil {
@@ -607,7 +729,7 @@ func (w *workspaces) files(p project, op, path, text, version, target string) (a
 				return old, nil
 			}
 			if version != old.Version {
-				return nil, errors.New("文件已在其他地方修改，请重新读取并对比改动")
+				return nil, &fileConflictError{"文件已在其他地方修改，请重新读取并对比改动"}
 			}
 			mode = info.Mode().Perm()
 		}

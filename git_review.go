@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,11 +82,19 @@ type gitReview struct {
 	binary, directory, root, prefix string
 	config, env                     []string
 	nestedWorktrees                 []string
+	bridgeRoot                      *os.Root
+	bridgeGitPaths                  []string
 }
 
 func (review *gitReview) command(ctx context.Context, args ...string) *exec.Cmd {
 	options := []string{"--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false",
 		"-c", "core.hooksPath=" + os.DevNull, "-c", "status.relativePaths=false", "-c", "color.ui=false"}
+	if review.bridgeRoot != nil {
+		options = append(options, "-c", "core.attributesFile="+os.DevNull, "-c", "core.excludesFile="+os.DevNull,
+			"-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "maintenance.auto=false",
+			"-c", "gc.auto=0", "-c", "submodule.recurse=false", "-c", "diff.ignoreSubmodules=all",
+			"-c", "protocol.allow=never")
+	}
 	cmd := exec.CommandContext(ctx, review.binary, append(options, args...)...)
 	cmd.Dir, cmd.Env = review.directory, review.env
 	configureCommand(cmd)
@@ -129,6 +138,9 @@ func (review *gitReview) discover(ctx context.Context) (bool, error) {
 		}
 	}
 	review.env = append(review.env, "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1")
+	if review.bridgeRoot != nil {
+		return review.discoverBridge(ctx)
+	}
 	top, detail, err := review.run(ctx, 64<<10, "rev-parse", "--show-toplevel")
 	if err != nil {
 		if strings.Contains(detail, "not a git repository") || strings.Contains(detail, "must be run in a work tree") {
@@ -177,6 +189,9 @@ func (review *gitReview) localPath(raw string) (string, bool) {
 		return "", false
 	}
 	path := strings.TrimSuffix(strings.TrimPrefix(raw, review.prefix), "/")
+	if review.bridgeRoot != nil && bridgeGitPathContains(review.bridgeGitPaths, path) {
+		return "", false
+	}
 	if _, err := relPath(path); err != nil || path == "" || path == "." || !utf8.ValidString(path) {
 		return "", false
 	}
@@ -188,6 +203,9 @@ var gitStatuses = map[byte]string{'M': "modified", 'A': "added", 'D': "deleted",
 func (review *gitReview) status(ctx context.Context, paths ...string) (gitReviewStatus, error) {
 	result := gitReviewStatus{Repository: true, Changes: []gitChange{}}
 	args := []string{"status", "--porcelain=v1", "--branch", "--no-ahead-behind", "-z", "--untracked-files=all", "--renames", "--ignore-submodules=dirty", "--"}
+	if review.bridgeRoot != nil {
+		args[len(args)-2] = "--ignore-submodules=all"
+	}
 	output, _, err := review.run(ctx, 1<<20, append(args, paths...)...)
 	if err != nil {
 		return result, gitReviewError(ctx)
@@ -363,7 +381,7 @@ func (review *gitReview) indexState(ctx context.Context) (gitIndexState, error) 
 	err = review.readRepoRecords(ctx, []string{"diff", "--cached", "--name-only", "-z", "--no-renames", "--no-relative",
 		"--ignore-submodules=dirty", "--no-ext-diff", "--no-textconv", "--ita-invisible-in-index", base, "--"}, func(record []byte) {
 		digest.Write(record)
-		if strings.HasPrefix(string(record), review.prefix) {
+		if strings.HasPrefix(string(record), review.prefix) && !bridgeGitPathContains(review.bridgeGitPaths, string(record)) {
 			state.hasStaged = true
 		} else {
 			state.stagedOutside = true
@@ -477,6 +495,9 @@ func (review *gitReview) diff(ctx context.Context, root *os.Root, item gitChange
 		return untrackedPatch(root, item.Path)
 	}
 	args := []string{"diff", "--no-color", "--no-ext-diff", "--no-textconv", "--relative", "--find-renames", "--ignore-submodules=dirty", "--submodule=short"}
+	if review.bridgeRoot != nil {
+		args[len(args)-2] = "--ignore-submodules=all"
+	}
 	if item.Group == "staged" {
 		args = append(args, "--cached")
 	}
@@ -504,6 +525,10 @@ func gitReviewRPC(ctx context.Context, pr project, q rpc, nestedWorktrees ...str
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	review := gitReview{directory: pr.Path, nestedWorktrees: nestedWorktrees}
+	return review.reviewRPC(ctx, root, q)
+}
+
+func (review *gitReview) reviewRPC(ctx context.Context, root *os.Root, q rpc) (any, error) {
 	paths := []string{"."}
 	if q.Op == "git.diff" {
 		if name, err := relPath(q.Path); err != nil || name == "." {
@@ -525,7 +550,7 @@ func gitReviewRPC(ctx context.Context, pr project, q rpc, nestedWorktrees ...str
 		if q.Op == "git.status" {
 			return gitReviewStatus{Changes: []gitChange{}}, nil
 		}
-		return nil, errors.New("这个项目不在 Git 工作目录内")
+		return nil, errGitNoWorktree
 	}
 	if q.Op == "git.status" {
 		return review.overview(ctx)
@@ -539,7 +564,7 @@ func gitReviewRPC(ctx context.Context, pr project, q rpc, nestedWorktrees ...str
 			return review.diff(ctx, root, change)
 		}
 	}
-	return nil, errors.New("改动已变化，请刷新列表")
+	return nil, errGitChangeStale
 }
 
 func stageGitPaths(paths, nestedWorktrees []string) ([]string, error) {
@@ -562,26 +587,10 @@ func stageGitPaths(paths, nestedWorktrees []string) ([]string, error) {
 }
 
 func (a *agent) gitWriteRPC(ctx context.Context, pr project, q rpc) (any, error) {
-	for _, path := range []string{q.Path, q.Target} {
-		if path != "" {
-			if _, err := relPath(path); err != nil || path == "." {
-				return nil, errors.New("请选择项目内的 Git 改动")
-			}
-		}
+	text, err := gitWriteInputs(q)
+	if err != nil {
+		return nil, err
 	}
-	if q.Op != "git.commit" && q.Stage != "all" && q.Path == "" {
-		return nil, errors.New("请选择项目内的 Git 改动")
-	}
-	text := strings.TrimSpace(q.Text)
-	if q.Op == "git.commit" {
-		if text == "" {
-			return nil, errors.New("请输入提交说明")
-		}
-		if len(text) > 8192 || strings.ContainsRune(text, 0) {
-			return nil, errors.New("提交说明不能超过 8192 字节或包含空字符")
-		}
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, gitWorkspaceTimeout)
 	defer cancel()
 	unlock, err := a.lockGit(ctx)
@@ -595,12 +604,40 @@ func (a *agent) gitWriteRPC(ctx context.Context, pr project, q rpc) (any, error)
 	}
 	defer root.Close()
 	review := gitReview{directory: pr.Path, nestedWorktrees: a.projects.nestedManagedWorktrees(pr.Path)}
+	return review.writeRPC(ctx, q, text, func() { a.broadcast(workEvent{Event: "fs", Project: pr.ID}) })
+}
+
+func gitWriteInputs(q rpc) (string, error) {
+	for _, path := range []string{q.Path, q.Target} {
+		if path != "" {
+			if _, err := relPath(path); err != nil || path == "." {
+				return "", errors.New("请选择项目内的 Git 改动")
+			}
+		}
+	}
+	if q.Op != "git.commit" && q.Stage != "all" && q.Path == "" {
+		return "", errors.New("请选择项目内的 Git 改动")
+	}
+	text := strings.TrimSpace(q.Text)
+	if q.Op == "git.commit" {
+		if text == "" {
+			return "", errors.New("请输入提交说明")
+		}
+		if len(text) > 8192 || strings.ContainsRune(text, 0) {
+			return "", errors.New("提交说明不能超过 8192 字节或包含空字符")
+		}
+	}
+
+	return text, nil
+}
+
+func (review *gitReview) writeRPC(ctx context.Context, q rpc, text string, changed func()) (any, error) {
 	repo, err := review.discover(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if !repo {
-		return nil, errors.New("这个项目不在 Git 工作目录内")
+		return nil, errGitNoWorktree
 	}
 
 	paths := []string{q.Path}
@@ -647,14 +684,21 @@ func (a *agent) gitWriteRPC(ctx context.Context, pr project, q rpc) (any, error)
 			return nil, gitWriteError(ctx, q.Op, detail)
 		}
 	}
-	a.broadcast(workEvent{Event: "fs", Project: pr.ID})
+	if changed != nil {
+		changed()
+	}
 	if commit != "" {
 		return review.commitResult(ctx, commit)
 	}
 	return review.overview(ctx)
 }
 
-var errGitCommitStale = errors.New("暂存区或分支已发生变化，请刷新后再提交")
+var (
+	errGitCommitStale = errors.New("暂存区或分支已发生变化，请刷新后再提交")
+	errGitNoWorktree  = errors.New("这个项目不在 Git 工作目录内")
+	errGitChangeStale = errors.New("改动已变化，请刷新列表")
+	errGitAuthor      = errors.New("尚未配置 Git 作者信息（user.name / user.email），请在终端配置后重试")
+)
 
 func copyGitIndex(source, target string) error {
 	in, err := os.Open(source)
@@ -754,7 +798,7 @@ func gitWriteError(ctx context.Context, op, detail string) error {
 	}
 	if op == "git.commit" && (strings.Contains(detail, "identity unknown") || strings.Contains(detail, "empty ident name") || strings.Contains(detail, "empty ident email") ||
 		strings.Contains(detail, "unable to auto-detect email address")) {
-		return errors.New("尚未配置 Git 作者信息（user.name / user.email），请在终端配置后重试")
+		return errGitAuthor
 	}
 	if detail = strings.ToValidUTF8(strings.TrimSpace(detail), "�"); detail != "" {
 		return errors.New(detail)
@@ -773,4 +817,305 @@ func (review *gitReview) commitResult(ctx context.Context, commit string) (gitCo
 		return gitCommitResult{}, err
 	}
 	return gitCommitResult{Commit: parts[0], FullHash: parts[1], Subject: parts[2], Branch: status.Branch, Status: status}, nil
+}
+
+func bridgeGit(ctx context.Context, root *os.Root, pr project, q rpc) (any, error) {
+	for _, path := range []string{q.Path, q.Target} {
+		if path == "" {
+			continue
+		}
+		if _, err := bridgeWorkspacePath(root, path, false); err != nil {
+			return nil, err
+		}
+	}
+	review := gitReview{directory: pr.Path, bridgeRoot: root}
+	var value any
+	var err error
+	switch q.Op {
+	case "git.status", "git.diff":
+		if q.Op == "git.diff" && (q.Path == "" || q.Path == ".") {
+			return nil, newBridgeError("INVALID_ARGUMENT", "Select a Git change inside the workspace")
+		}
+		value, err = review.reviewRPC(ctx, root, q)
+	case "git.branches":
+		value, err = review.bridgeBranches(ctx)
+	default:
+		text, inputErr := gitWriteInputs(q)
+		if inputErr != nil {
+			return nil, newBridgeError("INVALID_ARGUMENT", "Invalid Git path or commit message")
+		}
+		value, err = review.writeRPC(ctx, q, text, nil)
+	}
+	var problem *bridgeProblem
+	switch {
+	case err == nil:
+		return value, nil
+	case ctx.Err() != nil:
+		return nil, bridgeError(ctx.Err())
+	case errors.As(err, &problem):
+		return nil, problem
+	case errors.Is(err, errGitCommitStale), errors.Is(err, errGitChangeStale):
+		return nil, newBridgeError("CONFLICT", "The Git index or change has been updated")
+	case errors.Is(err, errGitNoWorktree):
+		return nil, newBridgeError("NOT_FOUND", "No Git worktree exists inside the authorized root")
+	case errors.Is(err, errGitAuthor):
+		return nil, newBridgeError("INVALID_ARGUMENT", "Configure user.name and user.email in the workspace Git repository")
+	default:
+		return nil, newBridgeError("DESKTOP_UNAVAILABLE", "Git could not complete the workspace operation")
+	}
+}
+
+func (review *gitReview) bridgeBranches(ctx context.Context) (gitBranchList, error) {
+	repository, err := review.discover(ctx)
+	result := gitBranchList{Repository: repository, Branches: []gitBranchInfo{}}
+	if err != nil || !repository {
+		return result, err
+	}
+	result.Current, err = gitCurrentBranch(ctx, review)
+	if err == nil {
+		result.Branches, err = gitLocalBranches(ctx, review, result.Current)
+	}
+	return result, err
+}
+
+func bridgeGitDenied() error {
+	return newBridgeError("FORBIDDEN", "The Git repository references an unsafe path or configuration")
+}
+
+type bridgeGitDirectories struct {
+	git, common string // Relative to the already open workspace root.
+}
+
+func bridgeGitPathContains(dirs []string, path string) bool {
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		relative, err := filepath.Rel(dir, path)
+		if err == nil && (relative == "." || filepath.IsLocal(relative)) {
+			return true
+		}
+	}
+	return false
+}
+
+func bridgeWorkspaceGitDirs(root *os.Root) []string {
+	dirs, repo, err := bridgeGitDirs(root, ".")
+	if err != nil || !repo {
+		return nil
+	}
+	return []string{dirs.git, dirs.common}
+}
+
+func (review *gitReview) discoverBridge(ctx context.Context) (bool, error) {
+	root := review.bridgeRoot
+	dirs, repository, err := bridgeGitDirs(root, ".")
+	if err != nil || !repository {
+		return false, err
+	}
+	review.env = append(review.env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ATTR_NOSYSTEM=1")
+	checked := make(map[string]bool)
+	if err := review.checkGitMetadata(ctx, dirs, ".", checked); err != nil {
+		return false, err
+	}
+	// Git can inspect a nested repository while walking untracked files or
+	// adding a directory. Validate its metadata before starting those walks.
+	err = fs.WalkDir(root.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return bridgeGitDenied()
+		}
+		if path == "." {
+			return nil
+		}
+		name := filepath.FromSlash(path)
+		if name == dirs.git || name == dirs.common {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.EqualFold(entry.Name(), ".git") {
+			return nil
+		}
+		nested, repository, err := bridgeGitDirs(root, filepath.Dir(name))
+		if err != nil || !repository {
+			return bridgeGitDenied()
+		}
+		if err := review.checkGitMetadata(ctx, nested, filepath.Dir(name), checked); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	for path := range checked {
+		review.bridgeGitPaths = append(review.bridgeGitPaths, filepath.ToSlash(path))
+	}
+	slices.Sort(review.bridgeGitPaths)
+	// An in-root gitfile may point at metadata with a name Git would otherwise
+	// treat as untracked. Exclude these paths from staging.
+	review.nestedWorktrees = review.bridgeGitPaths
+	review.env = append(review.env,
+		"GIT_DIR="+filepath.Join(review.directory, dirs.git),
+		"GIT_COMMON_DIR="+filepath.Join(review.directory, dirs.common),
+		"GIT_WORK_TREE="+review.directory,
+	)
+	review.root = review.directory
+	return true, nil
+}
+
+func bridgeGitDirs(root *os.Root, worktree string) (bridgeGitDirectories, bool, error) {
+	marker := filepath.Join(worktree, ".git")
+	info, err := root.Lstat(marker)
+	if errors.Is(err, os.ErrNotExist) {
+		return bridgeGitDirectories{}, false, nil
+	}
+	if err != nil {
+		return bridgeGitDirectories{}, false, bridgeGitDenied()
+	}
+	gitDir := marker
+	if !info.IsDir() {
+		line, err := bridgeGitFile(root, marker, 64<<10)
+		if err != nil {
+			return bridgeGitDirectories{}, false, err
+		}
+		target, ok := strings.CutPrefix(strings.TrimRight(string(line), "\r\n"), "gitdir: ")
+		if !ok {
+			return bridgeGitDirectories{}, false, bridgeGitDenied()
+		}
+		gitDir, err = bridgeGitDirPath(root, worktree, target)
+		if err != nil {
+			return bridgeGitDirectories{}, false, err
+		}
+	}
+	common := gitDir
+	line, err := bridgeGitFile(root, filepath.Join(gitDir, "commondir"), 64<<10)
+	if err == nil {
+		common, err = bridgeGitDirPath(root, gitDir, strings.TrimRight(string(line), "\r\n"))
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return bridgeGitDirectories{}, false, err
+	}
+	return bridgeGitDirectories{git: gitDir, common: common}, true, nil
+}
+
+func bridgeGitDirPath(root *os.Root, base, raw string) (string, error) {
+	if raw == "" || strings.ContainsAny(raw, "\r\n\x00") || !utf8.ValidString(raw) {
+		return "", bridgeGitDenied()
+	}
+	path := filepath.FromSlash(raw)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root.Name(), base, path)
+	}
+	name, err := filepath.Rel(root.Name(), path)
+	if err != nil || name == "." || !filepath.IsLocal(name) || bridgeCheckGitPath(root, name) != nil {
+		return "", bridgeGitDenied()
+	}
+	if info, err := root.Lstat(name); err != nil || !info.IsDir() {
+		return "", bridgeGitDenied()
+	}
+	return name, nil
+}
+
+func bridgeGitFile(root *os.Root, name string, limit int64) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, os.ErrNotExist
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, bridgeGitDenied()
+	}
+	file, err := root.OpenFile(name, ignoreFileOpenFlags, 0)
+	if err != nil {
+		return nil, bridgeGitDenied()
+	}
+	defer file.Close()
+	if item, err := file.Stat(); err != nil || !os.SameFile(info, item) {
+		return nil, bridgeGitDenied()
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, bridgeGitDenied()
+	}
+	return data, nil
+}
+
+func (review *gitReview) checkGitMetadata(ctx context.Context, dirs bridgeGitDirectories, worktree string, checked map[string]bool) error {
+	root := review.bridgeRoot
+	for _, dir := range []string{dirs.common, dirs.git} {
+		if checked[dir] {
+			continue
+		}
+		err := fs.WalkDir(root.FS(), filepath.ToSlash(dir), func(path string, entry fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return bridgeGitDenied()
+			}
+			if path == filepath.ToSlash(filepath.Join(dir, "hooks")) && entry.IsDir() {
+				return fs.SkipDir
+			}
+			if entry.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 || (!entry.IsDir() && !entry.Type().IsRegular()) {
+				return bridgeGitDenied()
+			}
+			lower := strings.ToLower(path)
+			if strings.HasSuffix(lower, "/objects/info/alternates") || strings.HasSuffix(lower, "/objects/info/http-alternates") {
+				return bridgeGitDenied()
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		checked[dir] = true
+	}
+	if err := review.checkGitConfig(ctx, filepath.Join(dirs.common, "config"), dirs.git, worktree); err != nil {
+		return err
+	}
+	return review.checkGitConfig(ctx, filepath.Join(dirs.git, "config.worktree"), dirs.git, worktree)
+}
+
+func (review *gitReview) checkGitConfig(ctx context.Context, path, gitDir, worktree string) error {
+	config, err := bridgeGitFile(review.bridgeRoot, path, 256<<10)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return bridgeGitDenied()
+	}
+	// Parse only the bytes we inspected. Disable discovery and include expansion
+	// while asking Git to parse its own configuration syntax.
+	cmd := review.command(ctx, "config", "--file", "-", "--no-includes", "--null", "--list")
+	cmd.Env = append(cmd.Env, "GIT_DIR="+os.DevNull)
+	cmd.Stdin = bytes.NewReader(config)
+	output, _, err := runGit(cmd, 1<<20)
+	if err != nil || output.truncated {
+		return bridgeGitDenied()
+	}
+	for entry := range strings.SplitSeq(output.buf.String(), "\x00") {
+		key, value, _ := strings.Cut(entry, "\n")
+		key = strings.ToLower(key)
+		switch {
+		case key == "include.path", strings.HasPrefix(key, "includeif."), strings.HasPrefix(key, "filter."),
+			key == "core.alternaterefscommand":
+			return bridgeGitDenied()
+		case key == "core.worktree":
+			directory := filepath.FromSlash(value)
+			if !filepath.IsAbs(directory) {
+				directory = filepath.Join(review.directory, gitDir, directory)
+			}
+			if pathKey(directory) != pathKey(filepath.Join(review.directory, worktree)) {
+				return bridgeGitDenied()
+			}
+		}
+	}
+	return nil
 }

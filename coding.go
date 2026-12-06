@@ -14,16 +14,17 @@ import (
 )
 
 type proposal struct {
-	ID         string `json:"id"`
-	Chat       string `json:"chat"`
-	Project    string `json:"project"`
-	Directory  string `json:"directory"`
-	Command    string `json:"command"`
-	Kind       string `json:"kind,omitempty"`
-	Options    string `json:"options,omitempty"`
-	answerText string
-	answer     chan approvalReceipt
-	deadline   time.Time
+	ID           string `json:"id"`
+	Chat         string `json:"chat"`
+	Project      string `json:"project"`
+	Directory    string `json:"directory"`
+	Command      string `json:"command"`
+	Kind         string `json:"kind,omitempty"`
+	Options      string `json:"options,omitempty"`
+	bridgeFields string
+	answerText   string
+	answer       chan approvalReceipt
+	deadline     time.Time
 }
 type toolInput struct {
 	Model, OverrideModel, SessionToken, Mode, Permission                    string

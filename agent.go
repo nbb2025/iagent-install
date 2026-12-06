@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/pion/webrtc/v4"
 )
 
 type agent struct {
@@ -52,6 +51,7 @@ type agent struct {
 	link                            *socket
 	relayCooldown                   map[string]relayCooldownState
 	peers                           map[string]*peer
+	peerWorkers                     sync.WaitGroup
 }
 
 func (a *agent) lockGit(ctx context.Context) (func(), error) {
@@ -134,16 +134,33 @@ func (a *agent) local(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}
 }
+
+type uplinkPort struct {
+	peer         peerPort
+	installation *deviceInstallation
+	ready        func(string)
+	reconnecting func()
+	revoked      func()
+}
+
+func standaloneUplinkPort() uplinkPort {
+	return uplinkPort{peer: standalonePeerPort(), installation: runningInstallation()}
+}
+
 func (a *agent) runUplink() {
+	a.runUplinkWith(standaloneUplinkPort())
+}
+
+func (a *agent) runUplinkWith(port uplinkPort) {
 	delay := time.Second
 	var previousRelay string
 	for a.ctx.Err() == nil {
 		started := time.Now()
 		var err error
 		if a.multiRelay {
-			err = a.relayUplink(&previousRelay)
+			err = a.relayUplink(&previousRelay, port)
 		} else {
-			err = a.uplink()
+			err = a.uplinkWith(port)
 		}
 		if a.ctx.Err() != nil {
 			return
@@ -151,7 +168,9 @@ func (a *agent) runUplink() {
 		if time.Since(started) > 10*time.Second {
 			delay = time.Second
 		}
-		if err != nil {
+		if port.reconnecting != nil {
+			port.reconnecting()
+		} else if err != nil {
 			log.Printf("设备信令连接中断，将重新连接: %v", err)
 		}
 		select {
@@ -163,6 +182,10 @@ func (a *agent) runUplink() {
 	}
 }
 func (a *agent) uplink() error {
+	return a.uplinkWith(standaloneUplinkPort())
+}
+
+func (a *agent) uplinkWith(port uplinkPort) error {
 	address, _ := url.Parse(a.connectURL)
 	if address.Scheme == "https" {
 		address.Scheme = "wss"
@@ -170,10 +193,10 @@ func (a *agent) uplink() error {
 		address.Scheme = "ws"
 	}
 	address.Path = "/wire"
-	return a.uplinkTo(address.String(), a.webClient, nil)
+	return a.uplinkTo(address.String(), a.webClient, port, nil)
 }
 
-func (a *agent) uplinkTo(address string, client *http.Client, ready func()) error {
+func (a *agent) uplinkTo(address string, client *http.Client, port uplinkPort, ready func()) error {
 	ctx, done := context.WithTimeout(a.ctx, 10*time.Second)
 	c, resp, err := websocket.Dial(ctx, address, &websocket.DialOptions{HTTPClient: client})
 	done()
@@ -185,15 +208,21 @@ func (a *agent) uplinkTo(address string, client *http.Client, ready func()) erro
 	}
 	s := wrap(c)
 	defer s.close()
+	stopClose := context.AfterFunc(a.ctx, s.close)
+	defer stopClose()
 	a.mu.Lock()
 	owner := a.owner
 	a.mu.Unlock()
-	if err = s.send(packet{Kind: "agent", Device: a.id, Name: a.name, Owner: owner, RemoteRevoke: true, Installation: runningInstallation()}); err != nil {
+	if err = s.send(packet{Kind: "agent", Device: a.id, Name: a.name, Owner: owner, RemoteRevoke: true, Installation: port.installation}); err != nil {
 		return err
 	}
 	challenge, err := s.first(a.ctx)
 	if err != nil {
 		return fmt.Errorf("等待 Relay 注册质询: %w", err)
+	}
+	if challenge.Kind == "revoked" {
+		a.uplinkRevoked(port)
+		return errors.New("设备绑定已解除")
 	}
 	if challenge.Kind != "challenge" {
 		return errors.New("注册握手失败")
@@ -215,7 +244,7 @@ func (a *agent) uplinkTo(address string, client *http.Client, ready func()) erro
 	}
 	reply, err := s.first(a.ctx)
 	if err == nil && reply.Kind == "revoked" {
-		a.revokePeers()
+		a.uplinkRevoked(port)
 		return errors.New("设备绑定已解除")
 	}
 	if err != nil {
@@ -234,6 +263,9 @@ func (a *agent) uplinkTo(address string, client *http.Client, ready func()) erro
 	}
 	a.bindingUntil = time.Time{}
 	a.mu.Unlock()
+	if port.ready != nil {
+		port.ready(address)
+	}
 	defer func() {
 		a.mu.Lock()
 		if a.link == s {
@@ -261,10 +293,10 @@ func (a *agent) uplinkTo(address string, client *http.Client, ready func()) erro
 		}
 		switch frame.Kind {
 		case "revoked":
-			a.revokePeers()
+			a.uplinkRevoked(port)
 			return nil
 		case "join":
-			_, _ = a.newPeer(frame.Peer, frame.Pub, s, false)
+			_, _ = a.startPeer(frame.Peer, frame.Pub, s, false, port.peer)
 		case "box", "leave":
 			a.mu.Lock()
 			p := a.peers[frame.Peer]
@@ -277,6 +309,13 @@ func (a *agent) uplinkTo(address string, client *http.Client, ready func()) erro
 				}
 			}
 		}
+	}
+}
+
+func (a *agent) uplinkRevoked(port uplinkPort) {
+	a.revokePeers()
+	if port.revoked != nil {
+		port.revoked()
 	}
 }
 
@@ -326,51 +365,6 @@ func (a *agent) stateChanged() {
 	a.changed()
 }
 
-type messageAttachment struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	MIME string `json:"mime"`
-	Data string `json:"data"`
-}
-
-type rpc struct {
-	Attachments          []messageAttachment `json:"attachments,omitempty"`
-	receivedAt           int64
-	acceptedRoute        bool
-	Capabilities         map[string]any           `json:"capabilities"`
-	Run                  map[string]any           `json:"run"`
-	Project              string                   `json:"project"`
-	Path                 string                   `json:"path"`
-	Target               string                   `json:"target"`
-	Version              string                   `json:"version"`
-	Name                 string                   `json:"name"`
-	Command              string                   `json:"command"`
-	ScriptName           string                   `json:"scriptName"`
-	Force                bool                     `json:"force"`
-	Terminal             string                   `json:"terminal"`
-	Decision             string                   `json:"decision"`
-	Allow                bool                     `json:"allow"`
-	Rows                 int                      `json:"rows"`
-	Cols                 int                      `json:"cols"`
-	Offset               int64                    `json:"offset"`
-	Limit                int                      `json:"limit,omitempty"`
-	ID                   string                   `json:"id"`
-	Op                   string                   `json:"op"`
-	Token                string                   `json:"token"`
-	ActivateSocket       bool                     `json:"activateSocket"`
-	Stage                string                   `json:"stage"`
-	SDP                  string                   `json:"sdp"`
-	Negotiation          string                   `json:"negotiation"`
-	Candidate            *webrtc.ICECandidateInit `json:"candidate"`
-	Chat                 string                   `json:"chat"`
-	Subscription         string                   `json:"subscription"`
-	HistoryDigestVersion int                      `json:"digestVersion"`
-	Turn                 string                   `json:"turn"`
-	Text                 string                   `json:"text"`
-	Model                string                   `json:"model"`
-	Group                int64                    `json:"group"`
-	Before               int64                    `json:"before"`
-}
 type streamDelta struct {
 	Event   string `json:"event"`
 	Chat    string `json:"chat"`
@@ -416,7 +410,35 @@ type queuedRPC struct {
 	route   string
 }
 
+type peerPort struct {
+	authorize func(*peer, rpc, map[string]any) error
+	call      func(*peer, rpc, string) (any, error)
+	history   func(*peer, string) (historySnapshot, error)
+	sent      func(*peer, any, error)
+	close     func(*peer)
+	bridge    bool
+}
+
+func standalonePeerPort() peerPort {
+	return peerPort{
+		call: (*peer).callStandalone,
+		history: func(p *peer, chat string) (historySnapshot, error) {
+			return p.a.historySnapshot(p.ctx, chat, 0)
+		},
+		sent: func(p *peer, value any, err error) {
+			if upgrade, ok := value.(agentUpgradeReply); ok && upgrade.handoff != nil {
+				go p.a.finishUpgrade(upgrade.handoff, err)
+			}
+		},
+		close: (*peer).detachTerminals,
+	}
+}
+
 type peer struct {
+	port           peerPort
+	capabilities   []string // Protected by authMu.
+	bridgeEvents   chan bridgePeerEvent
+	bridgeSequence int64 // Protected by the agent mutex.
 	ops            chan queuedRPC
 	readOps        chan queuedRPC
 	catalogOps     chan queuedRPC
@@ -450,12 +472,16 @@ type peer struct {
 }
 
 func (a *agent) newPeer(id, pub string, s *socket, local bool) (*peer, error) {
+	return a.startPeer(id, pub, s, local, standalonePeerPort())
+}
+
+func (a *agent) startPeer(id, pub string, s *socket, local bool, port peerPort) (*peer, error) {
 	keys, e := keysFor(a.store.identity, pub, "workspace", false)
 	if e != nil {
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
-	p := &peer{a: a, id: id, keys: keys, signal: s, local: local, ctx: ctx, cancel: cancel, incoming: make(chan incoming, 24), updates: make(chan struct{}, 1), deltas: make(chan streamDelta, 24)}
+	p := &peer{a: a, port: port, id: id, keys: keys, signal: s, local: local, ctx: ctx, cancel: cancel, incoming: make(chan incoming, 24), updates: make(chan struct{}, 1), deltas: make(chan streamDelta, 24)}
 	p.events = make(chan workEvent, 32)
 	p.notices = make(chan workEvent, 32)
 	p.ops = make(chan queuedRPC, 32)
@@ -464,6 +490,9 @@ func (a *agent) newPeer(id, pub string, s *socket, local bool) (*peer, error) {
 	p.transportOps = make(chan queuedRPC, 64)
 	p.catalogOps = make(chan queuedRPC, 4)
 	p.missed = make(chan struct{}, 1)
+	if port.bridge {
+		p.bridgeEvents = make(chan bridgePeerEvent, 32)
+	}
 	a.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		a.mu.Unlock()
@@ -481,16 +510,16 @@ func (a *agent) newPeer(id, pub string, s *socket, local bool) (*peer, error) {
 	if previous != nil {
 		previous.close()
 	}
-	go p.process()
-	go p.respond(p.ops)
+	a.peerWorkers.Go(p.process)
+	a.peerWorkers.Go(func() { p.respond(p.ops) })
 	for range 4 {
-		go p.respond(p.readOps)
+		a.peerWorkers.Go(func() { p.respond(p.readOps) })
 	}
-	go p.respond(p.controls)
-	go p.respond(p.transportOps)
-	go p.respond(p.catalogOps)
-	go p.controlNotices()
-	go p.notifications()
+	for _, queue := range []chan queuedRPC{p.controls, p.transportOps, p.catalogOps} {
+		a.peerWorkers.Go(func() { p.respond(queue) })
+	}
+	a.peerWorkers.Go(p.controlNotices)
+	a.peerWorkers.Go(p.notifications)
 	return p, nil
 }
 func (p *peer) signalGone() {
@@ -511,7 +540,9 @@ func (p *peer) close() {
 			delete(p.a.peers, p.id)
 		}
 		p.a.mu.Unlock()
-		p.detachTerminals()
+		if p.port.close != nil {
+			p.port.close(p)
+		}
 		p.mu.Lock()
 		link := p.rtc
 		p.rtc = nil
@@ -620,7 +651,13 @@ func (p *peer) notifications() {
 				}
 				_ = p.send(route, e)
 			}
+		case event := <-p.bridgeEvents:
+			p.deliverBridgeEvent(event)
 		case <-p.missed:
+			if p.port.bridge {
+				p.deliverBridgeEvent(bridgePeerEvent{name: "invalidate"})
+				continue
+			}
 			p.mu.Lock()
 			route := p.active
 			p.mu.Unlock()
@@ -689,6 +726,10 @@ func (p *peer) process() {
 				p.close()
 				return
 			}
+			if p.port.bridge && unpack(raw, &q.params) != nil {
+				p.close()
+				return
+			}
 			q.receivedAt = time.Now().UnixMilli()
 			p.mu.Lock()
 			q.acceptedRoute = p.active == frame.route
@@ -709,6 +750,14 @@ func (p *peer) process() {
 				"session.queueState", "session.overview", "session.search", "session.message", "session.locate",
 				"extensions.list", "extensions.get", "extensions.loaded", "projects.browse", "chat.attachment", "capabilities.get", "chat.generatedImage":
 				target = p.readOps
+			}
+			if p.port.bridge {
+				switch q.Op {
+				case "ask_user", "chat.stop", "session.steer":
+					target = p.controls
+				case "projects", "workspace-roots", "sessions.list", "history.page":
+					target = p.readOps
+				}
 			}
 			select {
 			case target <- queuedRPC{q, frame.route}:
@@ -751,25 +800,33 @@ func (p *peer) respond(requests <-chan queuedRPC) {
 			return
 		case request := <-requests:
 			q := request.request
-			value, e := p.call(q, request.route)
+			value, e := p.dispatch(q, request.route, p.port)
 			reply := map[string]any{"id": q.ID}
 			if e != nil {
-				reply["error"] = e.Error()
+				if p.port.bridge {
+					reply["error"] = bridgeError(e)
+				} else {
+					reply["error"] = e.Error()
+				}
 			} else {
 				reply["value"] = value
 			}
 			negotiating := q.Op == "offer" || q.Op == "ice.candidate" || q.Op == "activate" || q.Op == "authorize" || q.Op == "route.barrier"
 			limit := wireLimit
-			if q.Op == "chat.generatedImage" {
+			if !p.port.bridge && q.Op == "chat.generatedImage" {
 				limit = largeWireLimit
 			}
 			sendErr := p.sendValueWithLimit(request.route, reply, !negotiating, limit)
-			if upgrade, ok := value.(agentUpgradeReply); ok && upgrade.handoff != nil {
-				go p.a.finishUpgrade(upgrade.handoff, sendErr)
+			if p.port.sent != nil {
+				p.port.sent(p, value, sendErr)
 			}
 			if errors.Is(sendErr, errWireLimit) {
 				value = nil
-				sendErr = p.sendValue(request.route, map[string]any{"id": q.ID, "error": "设备响应过大，无法通过中继传输"}, !negotiating)
+				var problem any = "设备响应过大，无法通过中继传输"
+				if p.port.bridge {
+					problem = newBridgeError("BUSY", "The device response exceeds the wire limit")
+				}
+				sendErr = p.sendValue(request.route, map[string]any{"id": q.ID, "error": problem}, !negotiating)
 			}
 			if q.Op == "history.watch" {
 				if sendErr != nil {
@@ -857,6 +914,10 @@ func (p *peer) validateImageSelection(value any) (map[string]any, error) {
 }
 
 func (p *peer) call(q rpc, route string) (any, error) {
+	return p.dispatch(q, route, standalonePeerPort())
+}
+
+func (p *peer) dispatch(q rpc, route string, port peerPort) (any, error) {
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -867,9 +928,15 @@ func (p *peer) call(q rpc, route string) (any, error) {
 		}
 		u, err := a.api.who(p.ctx, q.Token)
 		if err != nil {
+			if port.bridge {
+				return nil, newBridgeError("FORBIDDEN", "The peer's login could not be verified")
+			}
 			return nil, err
 		}
 		if u.ID != a.owner {
+			if port.bridge {
+				return nil, newBridgeError("FORBIDDEN", "This device belongs to another owner")
+			}
 			return nil, errors.New("这台设备属于其他账号")
 		}
 		reply := map[string]any{"id": a.id, "name": a.name, "parallelRTC": 1}
@@ -882,6 +949,13 @@ func (p *peer) call(q rpc, route string) (any, error) {
 			if p.signalLost || p.ctx.Err() != nil || (!firstAuth && p.active != route) {
 				return nil, errors.New("设备连接已切换")
 			}
+		}
+		if port.authorize != nil {
+			if err := port.authorize(p, q, reply); err != nil {
+				return nil, err
+			}
+		}
+		if q.ActivateSocket {
 			p.active = route
 			p.relayActivated = route == "relay"
 			reply["route"] = route
@@ -892,6 +966,9 @@ func (p *peer) call(q rpc, route string) (any, error) {
 		return reply, nil
 	}
 	if err := p.revalidate(); err != nil {
+		if port.bridge {
+			return nil, newBridgeError("FORBIDDEN", "The peer's login is no longer authorized")
+		}
 		return nil, err
 	}
 	if q.Op == "route.barrier" {
@@ -954,6 +1031,11 @@ func (p *peer) call(q rpc, route string) (any, error) {
 	if !q.acceptedRoute && (active == "" || active != route) {
 		return nil, errors.New("工作区连接尚未就绪")
 	}
+	return port.call(p, q, route)
+}
+
+func (p *peer) callStandalone(q rpc, route string) (any, error) {
+	a := p.a
 	if (strings.HasPrefix(q.Op, "session.") && q.Op != "session.compact" && q.Op != "session.deliver") || strings.HasPrefix(q.Op, "sessions.") || strings.HasPrefix(q.Op, "extensions.") {
 		return p.managementRPC(q)
 	}
