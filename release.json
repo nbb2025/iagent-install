@@ -1,1 +1,1 @@
-{"version":"v0.2.8","notes":["修复 macOS、Linux 和 Windows 的 Codex 设备安装程序误下载工作台页面导致校验失败的问题。控制平面模式直接从 CNB 下载，普通模式在站点下载失败或校验不符时回退至 CNB。"]}
+{"version":"v0.2.9","notes":["修复 macOS、Linux 和 Windows 的 Codex 设备安装程序误下载工作台页面导致校验失败的问题。控制平面模式直接从 CNB 下载，普通模式在站点下载失败或校验不符时回退至 CNB。"]}
