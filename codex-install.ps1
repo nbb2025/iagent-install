@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)][Alias('Server')][string]$Site,
-  [string]$Workspace = (Get-Location).Path,
+  [string]$Workspace = '',
   [string]$Data = (Join-Path $env:APPDATA 'iAgent Codex'),
   [switch]$ControlPlane,
   [string]$BindKey = '',
@@ -11,21 +11,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $Server = $Site.TrimEnd('/')
 $cnbBase = if ($env:IAGENT_CNB_BASE) { $env:IAGENT_CNB_BASE.TrimEnd('/') } else { 'https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download' }
-function Test-ProjectWorkspace([string]$Path) {
-  if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-  $absolute = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-  $root = [IO.Path]::GetPathRoot($absolute)
-  $separators = [char[]]@('\', '/')
-  $directory = $absolute.TrimEnd($separators)
-  return $directory -ne ([string]$env:USERPROFILE).TrimEnd($separators) -and $directory -ne $root.TrimEnd($separators)
-}
-if (-not (Test-ProjectWorkspace $Workspace)) {
-  $workspaceError = 'Please cd into your project directory (not your user profile or a drive root) and re-run this command, or pass -Workspace.'
-  if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { throw $workspaceError }
-  try { $Workspace = Read-Host 'Enter project workspace directory for Codex' }
-  catch { throw $workspaceError }
-  if (-not (Test-ProjectWorkspace $Workspace)) { throw $workspaceError }
-}
 $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 switch ($architecture.ToUpperInvariant()) {
   'AMD64' { $arch = 'amd64' }
@@ -92,7 +77,11 @@ try {
     }
   }
   try {
-    $key | & $binary codex enroll --data $Data --server $Server --workspace $Workspace --key-stdin
+    try { & $binary codex stop --data $Data | Out-Null } catch {}
+    $enrollArgs = @('codex', 'enroll', '--data', $Data, '--server', $Server)
+    if ($PSBoundParameters.ContainsKey('Workspace') -and $Workspace) { $enrollArgs += @('--workspace', $Workspace) }
+    $enrollArgs += '--key-stdin'
+    $key | & $binary @enrollArgs
     if ($LASTEXITCODE -ne 0) { throw 'Codex enrollment failed.' }
   } finally { $key = $null }
   $absoluteData = [IO.Path]::GetFullPath($Data).TrimEnd('\')
@@ -100,7 +89,7 @@ try {
   $process = Start-Process -FilePath $binary -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $absoluteData 'codex-device.log') -RedirectStandardError (Join-Path $absoluteData 'codex-device-error.log')
   for ($attempt = 0; $attempt -lt 20; $attempt++) {
     $status = & $binary codex status --data $Data
-    if ($LASTEXITCODE -eq 0 -and ($status | ConvertFrom-Json).socket) { $status; return }
+    if ($LASTEXITCODE -eq 0 -and ($status | ConvertFrom-Json).state -eq 'ready') { $status; return }
     if ($process.HasExited) { break }
     Start-Sleep -Seconds 1
   }

@@ -5,20 +5,7 @@ umask 077
 site=${1:?Usage: codex-install.sh <server-origin> [workspace] [device-data-dir]}
 site=${site%/}
 cnb_base=${IAGENT_CNB_BASE:-https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download}
-workspace=${2:-$(pwd)}
-home_dir=${HOME%/}
-ws_dir=${workspace%/}
-if [ -z "$ws_dir" ] || [ "$ws_dir" = "$home_dir" ]; then
-  if [ -r /dev/tty ] && [ -w /dev/tty ] && ( : </dev/tty ) 2>/dev/null; then
-    printf 'Enter project workspace directory for Codex: ' >/dev/tty
-    IFS= read -r workspace </dev/tty || workspace=
-    ws_dir=${workspace%/}
-  fi
-  if [ -z "$ws_dir" ] || [ "$ws_dir" = "$home_dir" ]; then
-    echo 'Please cd into your project directory (not $HOME) and re-run this command, or pass the workspace path as the 2nd argument.' >&2
-    exit 1
-  fi
-fi
+workspace=${2:-}
 case "$(uname -s)" in
   Darwin) os=darwin; default_data="$HOME/Library/Application Support/iAgent Codex" ;;
   Linux) os=linux; default_data=${XDG_CONFIG_HOME:-"$HOME/.config"}'/iAgent Codex' ;;
@@ -68,11 +55,17 @@ if [ ! -f "$binary" ] || [ "$(hash_file "$binary")" != "$checksum" ]; then
   mv -f "$stage/agent" "$binary"
 fi
 chmod 700 "$binary"
+"$binary" codex stop --data "$data" >/dev/null || true
+set -- codex enroll --data "$data" --server "$site"
+if [ -n "$workspace" ]; then
+  set -- "$@" --workspace "$workspace"
+fi
+set -- "$@" --key-stdin
 if [ -n "${IAGENT_BIND_KEY:-}" ]; then
-  printf '%s\n' "$IAGENT_BIND_KEY" | "$binary" codex enroll --data "$data" --server "$site" --workspace "$workspace" --key-stdin
+  printf '%s\n' "$IAGENT_BIND_KEY" | "$binary" "$@"
   unset IAGENT_BIND_KEY
 else
-  "$binary" codex enroll --data "$data" --server "$site" --workspace "$workspace" --key-stdin
+  "$binary" "$@"
 fi
 mkdir -p "$data"
 chmod 700 "$data"
@@ -80,7 +73,7 @@ nohup "$binary" codex run --data "$data" </dev/null >>"$data/codex-device.log" 2
 pid=$!
 attempt=0
 while [ "$attempt" -lt 20 ]; do
-  if status=$("$binary" codex status --data "$data" 2>/dev/null) && printf '%s\n' "$status" | grep -q '"socket":'; then
+  if status=$("$binary" codex status --data "$data" 2>/dev/null) && printf '%s\n' "$status" | grep -q '"state"[[:space:]]*:[[:space:]]*"ready"'; then
     printf '%s\n' "$status"
     exit 0
   fi
