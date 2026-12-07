@@ -213,10 +213,16 @@ case "$2" in
 esac
 `
   const hash = createHash('sha256').update(agent).digest('hex')
+  const downloads = []
   const server = createServer((req, res) => {
     if (req.url === '/site-api/coding/sha256.txt') res.end(`${hash}  ${asset}\n`)
-    else if (req.url === `/install/${asset}`) res.end(agent)
-    else res.writeHead(404).end()
+    else if (req.url === `/install/${asset}`) {
+      downloads.push(req.url)
+      res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>Workbench</html>')
+    } else if (req.url === `/cnb/${asset}`) {
+      downloads.push(req.url)
+      res.end(agent)
+    } else res.writeHead(404).end()
   }).listen(0, '127.0.0.1')
   t.after(async () => {
     await new Promise(resolve => server.close(resolve))
@@ -225,12 +231,16 @@ esac
   await once(server, 'listening')
   const site = 'http://127.0.0.1:' + server.address().port
   const args = [installer('codex-install.sh'), site]
-  const env = { ...process.env, HOME: home, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: home }
+  const env = { ...process.env, HOME: home, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: home, XDG_DATA_HOME: home, IAGENT_CNB_BASE: `${site}/cnb/` }
   const defaultData = process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'iAgent Codex') : join(home, 'iAgent Codex')
 
   const generated = await run('sh', args, { ...env, IAGENT_CODING_CONTROL: '1', IAGENT_BIND_KEY: 'iac_fixture' }, { cwd: workspace })
+  assert.deepEqual(downloads.splice(0), [`/cnb/${asset}`])
   const customData = join(root, 'custom data')
-  const piped = await run('sh', [...args, workspace, customData], { ...env, IAGENT_BIND_KEY: '' }, { cwd: home, input: 'iac_pipe\n' })
+  const piped = await run('sh', [...args, workspace, customData], {
+    ...env, XDG_CACHE_HOME: join(root, 'fallback-cache'), IAGENT_CODING_CONTROL: '', IAGENT_BIND_KEY: ''
+  }, { cwd: home, input: 'iac_pipe\n' })
+  assert.deepEqual(downloads, [`/install/${asset}`, `/cnb/${asset}`])
   for (const [result, data, key] of [[generated, defaultData, 'iac_fixture'], [piped, customData, 'iac_pipe']]) {
     assert.equal(result.error, null, result.output)
     assert.deepEqual(result.output.trim().split('\n'), [
@@ -250,15 +260,24 @@ test('PowerShell Codex installer accepts the workbench command and piped keys', 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $env:IAGENT_TEST_PROJECT
 $cache = Join-Path $env:LOCALAPPDATA 'iAgent\codex-cache'
-[void][IO.Directory]::CreateDirectory($cache)
-$payload = Join-Path $cache 'fixture'
+$payload = Join-Path $env:LOCALAPPDATA 'fixture'
 Set-Content -LiteralPath $payload -Value 'fixture'
 $checksum = (Get-FileHash -LiteralPath $payload).Hash.ToLowerInvariant()
 $binary = Join-Path $cache "$checksum.exe"
-Move-Item -LiteralPath $payload -Destination $binary
+$asset = 'agent-windows-arm64.exe'
+$manifestUrl = 'https://ai.iagent.dev/site-api/coding/sha256.txt'
+$siteUrl = "https://ai.iagent.dev/install/$asset"
+$env:IAGENT_CNB_BASE = 'https://mirror.example/release/'
+$cnbUrl = "https://mirror.example/release/$asset"
+$downloads = [System.Collections.Generic.List[string]]::new()
 function curl.exe {
-  if ($args[1] -ne 'https://ai.iagent.dev/site-api/coding/sha256.txt') { throw 'Unexpected download' }
-  Set-Content -LiteralPath $args[3] -Value "$checksum  agent-windows-arm64.exe"
+  $downloads.Add($args[1])
+  switch ($args[1]) {
+    $manifestUrl { Set-Content -LiteralPath $args[3] -Value "$checksum  $asset" }
+    $siteUrl { Set-Content -LiteralPath $args[3] -Value '<html>Workbench</html>' }
+    $cnbUrl { Copy-Item -LiteralPath $payload -Destination $args[3] }
+    default { throw "Unexpected download: $args" }
+  }
   $global:LASTEXITCODE = 0
 }
 function Invoke-CodexFixture {
@@ -273,7 +292,11 @@ function Invoke-CodexFixture {
 function Start-Process { [PSCustomObject]@{ HasExited = $false } }
 Set-Alias -Name $binary -Value Invoke-CodexFixture
 & $env:IAGENT_TEST_INSTALLER -Site 'https://ai.iagent.dev' -ControlPlane -BindKey 'iac_fixture'
+if (($downloads -join ' ') -ne "$manifestUrl $cnbUrl") { throw "Unexpected control plane downloads: $downloads" }
+Remove-Item -LiteralPath $binary
+$downloads.Clear()
 'iac_', 'pipe' | & $env:IAGENT_TEST_INSTALLER -Server 'https://ai.iagent.dev/' -BindKey ''
+if (($downloads -join ' ') -ne "$manifestUrl $siteUrl $cnbUrl") { throw "Unexpected fallback downloads: $downloads" }
 `)
   const env = {
     ...process.env, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,

@@ -10,6 +10,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Server = $Site.TrimEnd('/')
+$cnbBase = if ($env:IAGENT_CNB_BASE) { $env:IAGENT_CNB_BASE.TrimEnd('/') } else { 'https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download' }
 function Test-ProjectWorkspace([string]$Path) {
   if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
   $absolute = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
@@ -57,9 +58,11 @@ try {
       }
     }
     if (-not (Test-Path -LiteralPath $stagedBinary)) {
-      & curl.exe -fsS "$Server/install/$asset" -o $stagedBinary
-      if ($LASTEXITCODE -ne 0) {
-        & curl.exe -fsSL "https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download/$asset" -o $stagedBinary
+      if (-not $ControlPlane) {
+        & curl.exe -fsS "$Server/install/$asset" -o $stagedBinary
+      }
+      if ($ControlPlane -or $LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $stagedBinary -Algorithm SHA256).Hash -ne $checksum) {
+        & curl.exe -fsSL "$cnbBase/$asset" -o $stagedBinary
         if ($LASTEXITCODE -ne 0) { throw 'Could not download the Codex device binary.' }
       }
     }

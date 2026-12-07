@@ -4,6 +4,7 @@ umask 077
 
 site=${1:?Usage: codex-install.sh <server-origin> [workspace] [device-data-dir]}
 site=${site%/}
+cnb_base=${IAGENT_CNB_BASE:-https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download}
 workspace=${2:-$(pwd)}
 home_dir=${HOME%/}
 ws_dir=${workspace%/}
@@ -55,8 +56,12 @@ if [ ! -f "$binary" ] || [ "$(hash_file "$binary")" != "$checksum" ]; then
   fi
   if [ -n "$current" ] && [ -f "$current/agent" ] && [ "$(hash_file "$current/agent")" = "$checksum" ]; then
     cp "$current/agent" "$stage/agent"
-  elif ! curl -fsS "$site/install/$asset" -o "$stage/agent"; then
-    curl -fsSL "https://cnb.cool/ai.iagent.dev/iagent-install/-/releases/latest/download/$asset" -o "$stage/agent"
+  elif [ "${IAGENT_CODING_CONTROL:-}" = 1 ]; then
+    curl -fsSL "${cnb_base%/}/$asset" -o "$stage/agent"
+  else
+    if ! curl -fsS "$site/install/$asset" -o "$stage/agent" || [ "$(hash_file "$stage/agent")" != "$checksum" ]; then
+      curl -fsSL "${cnb_base%/}/$asset" -o "$stage/agent"
+    fi
   fi
   [ "$(hash_file "$stage/agent")" = "$checksum" ] || { echo 'Codex device binary checksum mismatch.' >&2; exit 1; }
   chmod 700 "$stage/agent"
