@@ -13,18 +13,32 @@ import (
 	"time"
 )
 
+const subagentsCapability = "subagents.v1"
+
+type subagentAttribution struct {
+	ChildID string `json:"childId"`
+	Role    string `json:"role"`
+	Title   string `json:"title"`
+	Model   string `json:"model"`
+}
+
+type toolApprovalObserver struct{ changed func(bool) }
+
 type proposal struct {
-	ID           string `json:"id"`
-	Chat         string `json:"chat"`
-	Project      string `json:"project"`
-	Directory    string `json:"directory"`
-	Command      string `json:"command"`
-	Kind         string `json:"kind,omitempty"`
-	Options      string `json:"options,omitempty"`
+	ID           string               `json:"id"`
+	Chat         string               `json:"chat"`
+	Project      string               `json:"project"`
+	Directory    string               `json:"directory"`
+	Command      string               `json:"command"`
+	Kind         string               `json:"kind,omitempty"`
+	Options      string               `json:"options,omitempty"`
+	TurnID       string               `json:"turnId,omitempty"`
+	Subagent     *subagentAttribution `json:"subagent,omitempty"`
 	bridgeFields string
 	answerText   string
 	answer       chan approvalReceipt
 	deadline     time.Time
+	approval     *toolApprovalObserver
 }
 type toolInput struct {
 	Model, OverrideModel, SessionToken, Mode, Permission                    string
@@ -34,6 +48,36 @@ type toolInput struct {
 	ID, Chat, Project, Tool, Path, Text, Version, Old, Replacement, Command string
 	Options                                                                 []string
 	Offset, Limit                                                           int
+	TurnID, Stage                                                           string
+	Subagent                                                                *subagentAttribution
+	approval                                                                *toolApprovalObserver
+}
+
+func (q toolInput) proposal(kind, command, directory string) *proposal {
+	return &proposal{ID: q.ID, Chat: q.Chat, Project: q.Project, Kind: kind, Command: command, Directory: directory,
+		TurnID: q.TurnID, Subagent: q.Subagent, approval: q.approval}
+}
+
+func (q toolInput) allowsSubagentTool() bool {
+	if q.Permission != "ask" && q.Permission != "edits" && q.Permission != "auto" {
+		return false
+	}
+	readOnly := q.Mode == "plan"
+	switch q.Subagent.Role {
+	case "explorer", "code-reviewer":
+		readOnly = true
+	case "fixer", "test-runner", "ui-designer":
+	default:
+		return false
+	}
+	switch q.Tool {
+	case "list_files", "read_file", "project.instructions", "git_status", "git_diff":
+		return true
+	case "ask_user", "write_file", "edit_file", "make_directory", "run_command":
+		return !readOnly
+	default:
+		return false
+	}
 }
 
 type imageCredential struct {
@@ -107,6 +151,12 @@ func (a *agent) pendingCommands(chat string) []proposal {
 	return out
 }
 func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if q.Subagent != nil && !q.allowsSubagentTool() {
+		return nil, errors.New("tool is outside the subagent permission scope")
+	}
 	if q.Tool == "credentials.refresh" {
 		u, err := a.api.who(ctx, q.SessionToken)
 		if err != nil || u.ID != a.owner || u.ID != q.User {
@@ -149,7 +199,8 @@ func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem erro
 			}
 		}
 		options, _ := json.Marshal(q.Options)
-		item := &proposal{ID: q.ID, Chat: q.Chat, Project: q.Project, Command: q.Command, Kind: "question", Options: string(options)}
+		item := q.proposal("question", q.Command, "")
+		item.Options = string(options)
 		if err := a.awaitApproval(ctx, item); err != nil {
 			return nil, err
 		}
@@ -167,6 +218,10 @@ func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem erro
 		defer r.Close()
 		return projectRules(r, q.Path, true)
 	}
+	if q.Subagent != nil && (q.Tool == "git_status" || q.Tool == "git_diff") {
+		op := strings.Replace(q.Tool, "_", ".", 1)
+		return gitReviewRPC(ctx, p, rpc{Op: op, Path: q.Path, Stage: q.Stage}, a.projects.nestedManagedWorktrees(p.Path)...)
+	}
 	if q.Mode == "plan" && q.Tool != "read_file" && q.Tool != "list_files" {
 		return nil, errors.New("规划模式只允许读取项目，请先批准执行计划")
 	}
@@ -179,13 +234,16 @@ func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem erro
 			command = q.Command
 		}
 		if q.Permission != "auto" {
-			if err := a.awaitApproval(ctx, &proposal{ID: q.ID, Chat: q.Chat, Project: p.ID, Directory: p.Path, Kind: q.Tool, Command: command}); err != nil {
+			if err := a.awaitApproval(ctx, q.proposal(q.Tool, command, p.Path)); err != nil {
 				return nil, err
 			}
 		}
 		if q.Tool == "mcp.invoke" {
 			return map[string]bool{"allowed": true}, nil
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	switch q.Tool {
 	case "list_files":
@@ -242,7 +300,7 @@ func (a *agent) tool(ctx context.Context, q toolInput) (result any, problem erro
 			return nil, errors.New("命令无效")
 		}
 		if q.Permission != "auto" {
-			item := &proposal{ID: q.ID, Chat: q.Chat, Project: p.ID, Directory: p.Path, Kind: q.Tool, Command: q.Command}
+			item := q.proposal(q.Tool, q.Command, p.Path)
 			if err := a.awaitApproval(ctx, item); err != nil {
 				return nil, err
 			}

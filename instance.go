@@ -237,6 +237,9 @@ func runAgent(ctx context.Context, cancel context.CancelFunc, fail chan error, d
 		cancel()
 		return err
 	}
+	if a.engine == "paseo" {
+		go a.forwardEngineEvents(a.pi.events)
+	}
 	defer func() {
 		cancel()
 		_ = a.pi.in.Close()

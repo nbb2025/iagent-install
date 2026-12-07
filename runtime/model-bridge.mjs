@@ -14,7 +14,8 @@ export function bridgeRoute(path) {
 
 export function bridgeRequest(path, query, headers, body, request, state) {
   const info = state.model
-  const rules = request.rules && 'Follow these instructions from the selected project when working in it.\n\n' + request.rules
+  const rules = [request.rules && 'Follow these instructions from the selected project when working in it.\n\n' + request.rules,
+    request.guidance].filter(Boolean).join('\n\n')
   const auth = { 'Content-Type': 'application/json' }
   const level = info.reasoning && info.thinking_levels.includes(state.thinking) ? state.thinking : 'omit'
   const effort = info.thinking_level_map?.[level] ?? level

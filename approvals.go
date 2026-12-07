@@ -118,6 +118,10 @@ func (a *agent) awaitApproval(ctx context.Context, item *proposal) error {
 	a.publishActivityLocked(item.Chat)
 	a.workMu.Unlock()
 	a.changed()
+	if item.approval != nil {
+		item.approval.changed(true)
+		defer item.approval.changed(false)
+	}
 	timer := time.NewTimer(time.Until(item.deadline))
 	defer timer.Stop()
 	var result approvalReceipt

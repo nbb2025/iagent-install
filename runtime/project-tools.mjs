@@ -59,6 +59,29 @@ export function defineProjectTools(invoke) {
   }))
 }
 
+export function withProjectInstructions(invoke) {
+  const seen = new Map()
+  return async (tool, args, signal) => {
+    const pathTool = ['list_files', 'read_file', 'write_file', 'edit_file', 'make_directory'].includes(tool)
+    let rules
+    if (pathTool && typeof args.path === 'string') {
+      const dir = tool === 'list_files' ? args.path : args.path.split('/').slice(0, -1).join('/')
+      if (dir && dir !== '.') {
+        const text = await invoke('project.instructions', { path: dir }, signal)
+        if (text && seen.get(dir) !== text) {
+          seen.set(dir, text)
+          if (!['read_file', 'list_files'].includes(tool)) {
+            throw new Error('先阅读当前子目录的项目约定，再执行此操作。\n' + text)
+          }
+          rules = text
+        }
+      }
+    }
+    const result = await invoke(tool, args, signal)
+    return rules ? { result, projectInstructions: rules } : result
+  }
+}
+
 export function projectTools(chat, project, write) {
   return defineProjectTools(async (name, args, signal) => {
     const id = randomUUID()

@@ -14,6 +14,7 @@ import { messageAttachments } from './message-attachments.mjs'
 import { createSessionManagement } from './session-management.mjs'
 import { createComputerUse } from './computer-use.mjs'
 import { DEFAULT_IMAGE_MODEL, generateImages, readGeneratedImage } from './image-generation.mjs'
+import { allowsSubagentTool, createSubagents, orchestrationGuidance, runSubagent, SubagentError } from './subagents.mjs'
 
 if (process.platform !== 'win32') process.umask(0o077)
 const write = value => process.stdout.write(`${JSON.stringify(value)}\n`)
@@ -65,6 +66,17 @@ const capabilities = createComputerUse(piHome, { stopTurn: chat => stopTurn(chat
 const requests = new Map()
 const running = new Map()
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+const subagents = createSubagents({
+  bridgeSecret: credential, resolveKey: refreshModelCredential,
+  emit: value => write({ event: 'subagents.changed', value }),
+  launch(child, prompt, report) {
+    // A per-session environment stays local to the in-process Pi runtime.
+    return runSubagent({
+      IAGENT_PASEO_BRIDGE: bridgeOrigin, IAGENT_PASEO_CREDENTIAL: child.credential,
+      IAGENT_PASEO_CHAT: child.record.item.childId, IAGENT_PASEO_PI_HOME: piHome, IAGENT_PASEO_SUBAGENT: '1',
+    }, { cwd: child.request.workdir || root, prompt, signal: child.abort.signal, report })
+  },
+})
 let notification
 function changed() {
   if (!notification) notification = setTimeout(() => {
@@ -89,24 +101,30 @@ async function jsonBody(req) {
   return JSON.parse(Buffer.concat(chunks).toString())
 }
 
-function requestDevice(value, signal) {
+function requestDevice(value, signal, approval) {
   const id = randomUUID()
   return new Promise((resolve,reject) => {
     const stop = () => {
       requests.delete(id)
+      approval?.(id, false)
       write({ event:'tool.cancel', id })
       reject(new Error('操作已取消'))
     }
     const settle = (problem,result) => {
       signal.removeEventListener('abort', stop)
+      approval?.(id, false)
       if (problem) reject(new Error(problem))
       else resolve(result)
     }
-    requests.set(id,settle)
+    requests.set(id, { settle, approval: pending => approval?.(id, pending) })
     if (signal.aborted) return stop()
     signal.addEventListener('abort',stop,{once:true})
     write({event:'tool',value:{...value,id}})
   })
+}
+
+function refreshModelCredential({ user, group, model, sessionToken }, signal) {
+  return requestDevice({ tool: 'credentials.refresh', user, group, model, sessionToken }, signal)
 }
 
 function invalidateCredentials(request, status) {
@@ -119,12 +137,7 @@ function allowsDeviceTools(turn) {
   return turn.state.mode === 'agent' && !turn.request.compact
 }
 
-function restrictResponsesDeviceTools(body, turn) {
-  const allowed = tool => {
-    if (tool.name === 'generate_images') return allowsDeviceTools(turn)
-    if (tool.name === 'computer_use') return allowsDeviceTools(turn) && turn.deviceTools.computerUse
-    return true
-  }
+function restrictResponsesTools(body, allowed) {
   // Responses can replay declarations from the transcript. Remove device
   // tools there too when the current turn cannot execute them.
   if (Array.isArray(body.tools)) body.tools = body.tools.filter(allowed)
@@ -137,18 +150,47 @@ function restrictResponsesDeviceTools(body, turn) {
   }
 }
 
+function childRunState(child) {
+  const parent = settings.get(child.request.chat)
+  const permissions = ['ask', 'edits', 'auto']
+  const ceiling = Math.min(permissions.indexOf(parent.permission), permissions.indexOf(child.state.permission))
+  const mode = child.readOnly || parent.mode === 'plan' ? 'plan' : 'agent'
+  return { ...child.state, mode, permission: mode === 'plan' ? 'ask' : permissions[ceiling] || 'ask' }
+}
+
+function restrictChildTools(body, protocol, readOnly) {
+  const allowed = tool => allowsSubagentTool(readOnly, tool?.name) && tool.name !== 'project.instructions'
+  if (protocol === 'openai-responses') {
+    restrictResponsesTools(body, tool => tool?.type === 'function' && allowed(tool))
+  } else if (Array.isArray(body.tools)) {
+    if (protocol === 'openai-completions') body.tools = body.tools.filter(tool => tool?.type === 'function' && allowed(tool.function))
+    if (protocol === 'anthropic-messages') body.tools = body.tools.filter(tool => allowed(tool) && (!tool.type || tool.type === 'custom'))
+    if (protocol === 'google-generative-ai') body.tools = body.tools.flatMap(tool => {
+      const functionDeclarations = Array.isArray(tool?.functionDeclarations) ? tool.functionDeclarations.filter(allowed) : []
+      return functionDeclarations.length ? [{ functionDeclarations }] : []
+    })
+  }
+}
+
 const bridge = createServer(async (req, res) => {
   const [pathname, query] = req.url.split('?', 2)
   const match = /^\/([^/]+)\/(.+)$/.exec(pathname)
   const protocol = match && bridgeRoute(match[2])
   const localKey = protocol === 'anthropic-messages' ? req.headers['x-api-key']
     : protocol === 'google-generative-ai' ? req.headers['x-goog-api-key'] : undefined
-  const authorization = Buffer.from(localKey || req.headers.authorization?.replace(/^Bearer /, '') || '')
+  const presented = localKey || req.headers.authorization?.replace(/^Bearer /, '') || ''
+  const authorization = Buffer.from(presented)
   const expected = Buffer.from(credential)
-  if (authorization.length !== expected.length || !timingSafeEqual(authorization, expected)) return reply(res, 401, { error: '无效的本机请求' })
-  const turn = match && running.get(match[1])
+  const rootAuth = authorization.length === expected.length && timingSafeEqual(authorization, expected)
+  const child = rootAuth ? undefined : subagents.authenticate(presented)
+  if (!rootAuth && !child) return reply(res, 401, { error: '无效的本机请求' })
+  if (child && (match?.[1] !== child.record.item.childId || (!protocol && !['config', 'tool'].includes(match[2])))) {
+    return reply(res, 403, { error: 'Subagent credentials are scoped to their own model and allowed project tools.' })
+  }
+  const turn = child || (match && running.get(match[1]))
   if (match?.[2] === 'config' && req.method === 'GET' && uuid.test(match[1])) {
     try {
+      if (child) return reply(res, 200, { ...subagents.config(child), state: childRunState(child) })
       const state = settings.get(match[1])
       return reply(res, 200, { state, model: state.model, deviceTools: await capabilities.toolConfig() })
     } catch (error) { return reply(res, 500, {error:error.message}) }
@@ -157,21 +199,37 @@ const bridge = createServer(async (req, res) => {
   const webSearch = match[2] === 'web_search'
   const imageGeneration = match[2] === 'image_generate'
   const computerUse = match[2] === 'computer_use'
+  const orchestration = match[2] === 'subagents'
   if ((imageGeneration || computerUse) && !allowsDeviceTools(turn)) {
     return reply(res, 403, { error: '生图和电脑操作仅在代理模式可用' })
   }
   if (webSearch && turn.state.webSearch === false) return reply(res,403,{error:'本会话已关闭联网搜索'})
-  if (!webSearch && !imageGeneration && !computerUse && match[2] !== 'tool' && (!protocol || protocol !== turn.state.model.api)) return reply(res,404,{error:'无效的模型协议'})
+  if (!webSearch && !imageGeneration && !computerUse && !orchestration && match[2] !== 'tool' && (!protocol || protocol !== turn.state.model.api)) return reply(res,404,{error:'无效的模型协议'})
   const cancellation = new AbortController()
   const cancel = () => cancellation.abort()
   res.on('close', cancel)
   const signal = AbortSignal.any([turn.abort.signal, cancellation.signal])
   try {
     const body = await jsonBody(req)
+    signal.throwIfAborted()
+    if (orchestration) {
+      sessions.ensureOpen(match[1])
+      const value = await subagents.call(turn, body?.tool, body?.args === undefined ? {} : body.args, signal)
+      if (!res.destroyed) reply(res, 200, { value })
+      return
+    }
+    const state = child ? childRunState(child) : turn.state
     if (match[2] === 'tool') {
-      if ((!turn.request.project && body.tool !== 'ask_user') || !body.args || typeof body.tool !== 'string') return reply(res, 403, { error: '请先选择项目' })
+      if ((!turn.request.project && body?.tool !== 'ask_user') || !body?.args || typeof body.tool !== 'string') return reply(res, 403, { error: '请先选择项目' })
       if (body.tool.startsWith('credentials.')) return reply(res,403,{error:'无效的项目工具'})
-      const value = await requestDevice({...body.args, chat:match[1], project:turn.request.project, tool:body.tool, mode:turn.state.mode, permission:turn.state.permission}, signal)
+      if (child && !allowsSubagentTool(state.mode === 'plan', body.tool)) return reply(res, 403, { error: 'This tool is outside the subagent permission scope.' })
+      // Route fields and approval attribution are set by the bridge. Only accept tool arguments here.
+      const args = Object.fromEntries(['path', 'text', 'version', 'old', 'replacement', 'command', 'options', 'offset', 'limit', 'stage']
+        .filter(key => Object.hasOwn(body.args, key)).map(key => [key, body.args[key]]))
+      const attribution = child ? { subagent: subagents.attribution(child), turnId: turn.request.turn } : {}
+      const approval = child ? (id, pending) => subagents.updateApproval(child, id, pending) : undefined
+      const value = await requestDevice({ ...args, ...attribution, chat: turn.request.chat, project: turn.request.project,
+        tool: body.tool, mode: state.mode, permission: state.permission }, signal, approval)
       return reply(res, 200, { value })
     }
     if (computerUse) {
@@ -196,14 +254,17 @@ const bridge = createServer(async (req, res) => {
       return
     }
     const mark = (phase, at = Date.now()) => {
-      if (turn[phase]) return
+      if (child || turn[phase]) return
       turn[phase] = true
       write({ event: 'timing', value: { chat: turn.request.chat, turn: turn.request.turn, phase, at } })
     }
     if (turn.request.sessionToken && Date.now() - turn.request.grantCheckedAt > 120000) {
       try {
-        turn.request.key = await requestDevice({tool:'credentials.refresh',user:turn.request.user,group:turn.request.group,
-          model:turn.request.model,sessionToken:turn.request.sessionToken},signal)
+        const key = await refreshModelCredential(turn.request, signal)
+        signal.throwIfAborted()
+        if (typeof key !== 'string' || !key) throw new Error('无法读取模型凭据')
+        turn.request.key = key
+        child?.lease.secrets.add(key)
         turn.request.grantCheckedAt=Date.now()
       } catch (error) {
         if (turn.state.mode==='goal') settings.settle(turn.request.chat,'paused',error.message)
@@ -220,8 +281,13 @@ const bridge = createServer(async (req, res) => {
     }
     const requestedAt = Date.now()
     mark('modelRequested', requestedAt)
-    const upstream = bridgeRequest(match[2], query, req.headers, body, turn.request, turn.state)
-    if (protocol === 'openai-responses') restrictResponsesDeviceTools(upstream.body, turn)
+    const upstream = bridgeRequest(match[2], query, req.headers, body, turn.request, state)
+    if (child) restrictChildTools(upstream.body, protocol, state.mode === 'plan')
+    else if (protocol === 'openai-responses') restrictResponsesTools(upstream.body, tool => {
+      if (tool.name === 'generate_images') return allowsDeviceTools(turn)
+      if (tool.name === 'computer_use') return allowsDeviceTools(turn) && turn.deviceTools.computerUse
+      return true
+    })
     const response = await fetch(`${api}/${upstream.path}`, {
       method: 'POST', redirect: 'error', signal,
       headers: upstream.headers, body: JSON.stringify(upstream.body),
@@ -231,7 +297,7 @@ const bridge = createServer(async (req, res) => {
     res.writeHead(response.status, { 'Content-Type': response.headers.get('content-type') || 'application/json' })
     if (!response.body) return res.end()
     const stream = Readable.fromWeb(response.body)
-    if (turn.firstToken || !response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {
+    if (child || turn.firstToken || !response.ok || !response.headers.get('content-type')?.includes('text/event-stream')) {
       await pipeline(stream, res, { signal })
     } else {
       let tail = ''
@@ -251,7 +317,7 @@ const bridge = createServer(async (req, res) => {
     }
   } catch (error) {
     if (error instanceof WebSearchError) invalidateCredentials(turn.request, error.status)
-    if (!signal.aborted && !res.headersSent) reply(res, error instanceof WebSearchError ? error.status : 502, { error: error.message, errorCode: error.errorCode })
+    if (!signal.aborted && !res.headersSent) reply(res, error instanceof WebSearchError || error instanceof SubagentError ? error.status : 502, { error: error.message, errorCode: error.errorCode })
     else if (!res.writableEnded) res.destroy()
   } finally {
     res.removeListener('close', cancel)
@@ -306,6 +372,7 @@ const uploads = messageAttachments(piHome)
 const sessions = createSessionManagement({
   daemon, driver, piHome, running,
   clearSessionFiles(chat) {
+    subagents.clear(chat)
     extensions.forget(chat)
     sessionTools.forget(chat)
     uploads.forget(chat)
@@ -429,12 +496,14 @@ async function send(q) {
   }
   if (reloading.has(q.chat)) throw new Error('正在重新载入会话')
   q.extensionsRevision = extensions.revision(q.project)
+  q.guidance = !q.compact ? orchestrationGuidance(q.text) : undefined
+  if (Array.isArray(q.catalog)) q.catalog = q.catalog.map(describeModel)
   sessions.ensureOpen(q.chat)
   const info = describeModel(q.modelInfo || {id:q.model, api:'openai-responses', group_id:q.group, context_length:q.context, max_output_tokens:q.maxOutput})
   settings.choose(q.chat, info)
   const state = q.compact ? {...settings.get(q.chat), mode:'agent'} : q.approvePlan ? settings.approvePlan(q.chat) : settings.begin(q.chat, q.resumeGoal)
   const fingerprint = configFingerprint(info, state, q.extensionsRevision, deviceTools)
-  const turn = { request: q, state, deviceTools, source: modelSource(info), abort: new AbortController() }
+  const turn = { depth: 0, request: q, state, deviceTools, source: modelSource(info), abort: new AbortController() }
   recordActivity(q.chat, 'running')
   running.set(q.chat, turn)
   changed()
@@ -524,18 +593,20 @@ async function send(q) {
 async function stopTurn(chat, op) {
   const turn = running.get(chat)
   if (op !== 'stop' && settings.get(chat).mode !== 'goal') throw new Error('当前会话未处于目标模式')
+  if (turn) turn.stopping = true
+  const stopped = subagents.stop(chat)
   const value = settings.settle(chat, op === 'goal.stop' ? 'stopped' : 'paused', op === 'goal.stop' ? '用户已停止' : '用户已暂停')
-  if (turn && !turn.stopping) {
-    turn.stopping = true
-    try {
-      await turn.accepted.catch(() => {})
-      if (running.get(chat) === turn) await driver.cancelAgent(chat)
-    } finally {
-      turn.abort.abort()
-    }
+  if (turn) {
+    turn.stopRequest ??= (async () => {
+      try {
+        await turn.accepted.catch(() => {})
+        if (running.get(chat) === turn) await driver.cancelAgent(chat)
+      } finally { turn.abort.abort() }
+    })()
+    await turn.stopRequest
   }
   changed()
-  return value
+  return op === 'stop' ? stopped : value
 }
 
 const input = createInterface({ input: process.stdin })
@@ -546,7 +617,11 @@ input.on('line', async line => {
     if (q.op === 'tool.result') {
       const complete = requests.get(q.id)
       requests.delete(q.id)
-      complete?.(q.error, q.value)
+      complete?.settle(q.error, q.value)
+      return
+    }
+    if (q.op === 'tool.approval') {
+      if (typeof q.pending === 'boolean') requests.get(q.id)?.approval(q.pending)
       return
     }
     let value
@@ -559,6 +634,7 @@ input.on('line', async line => {
     } else if (q.op.startsWith('session.')) value = await sessionTools.handle(q)
     else if (q.op.startsWith('sessions.')) {
       if (reloading.has(q.chat)) throw new Error('正在重新载入会话')
+      if (q.op === 'sessions.delete' || q.op === 'sessions.archive') subagents.stop(q.chat)
       value = await sessions.handle(q)
       if (q.op === 'sessions.delete' || q.op === 'sessions.archive') await capabilities.release(q.chat)
       if (q.op === 'sessions.archive') {
@@ -591,6 +667,9 @@ input.on('line', async line => {
         changed()
       } else if (q.op === 'history') value = await history(q.chat, q.before)
       else if (q.op === 'send') value = await send(q)
+      else if (q.op === 'subagents.snapshot') value = subagents.snapshot(q.chat)
+      else if (q.op === 'subagents.trace') value = subagents.trace(q.chat, q)
+      else if (q.op === 'subagents.stop') value = subagents.stop(q.chat, q)
       else if (['stop','goal.pause','goal.stop'].includes(q.op)) value = await stopTurn(q.chat, q.op)
       else throw new Error('未知的本机运行时操作')
     }
@@ -600,6 +679,7 @@ input.on('line', async line => {
   }
 })
 input.once('close', async () => {
+  subagents.close()
   for (const turn of running.values()) turn.abort.abort()
   await capabilities.close()
   await client.dispose().catch(() => {})

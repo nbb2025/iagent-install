@@ -1,16 +1,16 @@
 import { mkdirSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import { InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai'
 import {
   createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices,
-  ModelRuntime, runRpcMode, SessionManager, SettingsManager,
+  runRpcMode, SessionManager, SettingsManager,
 } from '@earendil-works/pi-coding-agent'
-import { piModel, protocolBase, supportsNativeWebSearch } from './coding-models.mjs'
+import { supportsNativeWebSearch } from './coding-models.mjs'
 import { modelSource, paseoReplySession } from './reply-source.mjs'
 import { policyPrompt } from './run-settings.mjs'
 import { createDeviceExtensions } from './device-extensions.mjs'
 import { Type } from 'typebox'
-import { defineProjectTools } from './project-tools.mjs'
+import { defineProjectTools, withProjectInstructions } from './project-tools.mjs'
+import { createPaseoModel, subagentLeaseTimeout, subagentRoles } from './subagents.mjs'
 
 const bridge = process.env.IAGENT_PASEO_BRIDGE
 const credential = process.env.IAGENT_PASEO_CREDENTIAL
@@ -19,6 +19,12 @@ if (!bridge || !credential || !data) throw new Error('请通过 iAgent 设备服
 
 const cwd = process.cwd()
 const chat = process.env.IAGENT_PASEO_CHAT
+const config = chat ? await fetch(`${bridge}/${chat}/config`, { headers: { Authorization: `Bearer ${credential}` }, redirect: 'error' }).then(async response => {
+  if (!response.ok) throw new Error('无法读取设备上的会话配置')
+  return response.json()
+}) : {}
+const depth = config.subagent?.depth ?? (process.env.IAGENT_PASEO_SUBAGENT === '1' ? 1 : 0)
+if (depth !== 0) throw new Error('Subagents use an in-memory session.')
 const directory = join(data, 'sessions')
 mkdirSync(directory, { recursive: true, mode: 0o700 })
 const flags = process.argv.slice(2)
@@ -36,43 +42,10 @@ if (index >= 0) {
 // The daemon passes its entry-capture extension explicitly on the Pi command line.
 const extensions = flags.flatMap((flag, i) => flag === '--extension' ? [flags[i + 1]] : [])
 if (extensions.some(path => !path || !isAbsolute(path))) throw new Error('扩展文件必须使用绝对路径')
-const config = chat ? await fetch(`${bridge}/${chat}/config`, { headers: { Authorization: `Bearer ${credential}` } }).then(async response => {
-  if (!response.ok) throw new Error('无法读取设备上的会话配置')
-  return response.json()
-}) : {}
 const run = config.state || { mode:'agent', permission:'edits', thinking:'omit' }
-const runtime = await ModelRuntime.create({
-  credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
-  modelsPath: null, refreshOnCreate: false,
-})
-const upstream = piModel(config.model || {id:'responses',name:'iAgent Responses',api:'openai-responses'})
-const baseUrl = protocolBase(`${bridge}/${chat || 'probe'}`, upstream.api)
-runtime.registerProvider('iagent-workspace', {
-  name: 'iAgent', baseUrl, api: upstream.api, models: [{...upstream, baseUrl}],
-})
-await runtime.setRuntimeApiKey('iagent-workspace', credential)
-const model = runtime.getModel('iagent-workspace', upstream.id)
+const { runtime, upstream, model } = await createPaseoModel(bridge, chat, credential, config.model)
 const project = process.env.IAGENT_PASEO_PROJECT || ''
-const seenRules = new Map()
-async function invoke(tool, args, signal) {
-  const pathTool = ['list_files','read_file','write_file','edit_file','make_directory'].includes(tool)
-  let rules
-  if (pathTool && typeof args.path === 'string') {
-    const dir = tool === 'list_files' ? args.path : args.path.split('/').slice(0, -1).join('/')
-    if (dir && dir !== '.') {
-      const text = await invokeDevice('project.instructions', {path:dir}, signal)
-      if (text && seenRules.get(dir) !== text) {
-        seenRules.set(dir,text)
-        if (!['read_file','list_files'].includes(tool)) {
-          throw new Error('先阅读当前子目录的项目约定，再执行此操作。\n' + text)
-        }
-        rules = text
-      }
-    }
-  }
-  const result = await invokeDevice(tool,args,signal)
-  return rules ? { result, projectInstructions: rules } : result
-}
+const invoke = withProjectInstructions(invokeDevice)
 async function invokeDevice(tool, args, signal) {
   const response = await fetch(`${bridge}/${chat}/tool`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${credential}` },
@@ -150,13 +123,46 @@ const computerUseTool = deviceTool('computer_use', '电脑操作',
     expectedRevision: Type.Optional(revision),
   }))
 
+const childId = Type.Optional(Type.String())
+const orchestrationTools = chat && depth === 0 ? [
+  ['list_profiles', 'List available subagent roles, their permissions, and models from this account.', {}],
+  ['spawn_subagent', 'Start one scoped subagent. Specify its role and provide the context needed for an independent task. At most four subagents can run at once.', {
+    role: Type.Union(subagentRoles.map(role => Type.Literal(role))),
+    title: Type.String({ minLength: 1, maxLength: 240 }), prompt: Type.String({ minLength: 1, maxLength: 65536 }),
+    model: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+  }],
+  ['wait_subagents', 'Wait for selected subagents from this turn, or all active subagents from this turn. Returns their current status and any available results.', {
+    childIds: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+    timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: subagentLeaseTimeout })),
+  }],
+  ['get_subagent_status', 'Read the current status of a subagent or all subagents in this chat.', { childId }],
+  ['get_subagent_trace', 'Read recent subagent trace entries. Pass nextCursor as cursor to read older entries.', {
+    childId: Type.String(), cursor: Type.Optional(Type.Integer({ minimum: 0 })), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+  }],
+  ['stop_subagent', 'Stop one active subagent, or all active subagents in this chat.', { childId }],
+].map(([name, description, fields]) => ({
+  name, label: name, description, parameters: Type.Object(fields, { additionalProperties: false }),
+  async execute(_, args, signal) {
+    const response = await fetch(`${bridge}/${chat}/subagents`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${credential}` },
+      body: JSON.stringify({ tool: name, args }), signal, redirect: 'error',
+    })
+    const { value, error } = await response.json()
+    if (!response.ok) throw new Error(error || 'Subagent tool failed.')
+    return { content: [{ type: 'text', text: JSON.stringify(value) }], details: {} }
+  },
+})) : []
+
 const availableTools = [...(chat ? [askUser] : []), ...(chat && project ? defineProjectTools(invoke) : []), ...(chat ? addons.tools : [])]
 if (chat && run.webSearch !== false && supportsNativeWebSearch(config.model || upstream)) availableTools.push(webSearchTool)
 if (chat && run.mode === 'agent') {
   availableTools.push(generateImagesTool)
   if (config.deviceTools?.computerUse) availableTools.push(computerUseTool)
 }
-const tools = run.mode === 'plan' ? availableTools.filter(tool => ['read_file','list_files','read_skill','ask_user','web_search'].includes(tool.name)) : availableTools
+const tools = [
+  ...(run.mode === 'plan' ? availableTools.filter(tool => ['read_file','list_files','read_skill','ask_user','web_search'].includes(tool.name)) : availableTools),
+  ...orchestrationTools,
+]
 
 const host = await createAgentSessionRuntime(async target => {
   const services = await createAgentSessionServices({
@@ -178,7 +184,7 @@ const host = await createAgentSessionRuntime(async target => {
   // Pi can restore the earlier transcript tool loadout after a runtime reload.
   // Activate the device tools selected for this turn using the current config.
   const activeTools = new Set(result.session.getActiveToolNames())
-  for (const tool of [generateImagesTool, computerUseTool]) {
+  for (const tool of [generateImagesTool, computerUseTool, ...orchestrationTools]) {
     if (tools.includes(tool)) activeTools.add(tool.name)
     else activeTools.delete(tool.name)
   }

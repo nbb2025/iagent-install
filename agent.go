@@ -431,9 +431,16 @@ type EngineDescriptor struct {
 	StructuredErrors                             bool
 }
 
+func (d EngineDescriptor) negotiatesCapabilities() bool {
+	return d.StructuredErrors || len(d.Capabilities) != 0
+}
+
 func (d EngineDescriptor) describe(reply map[string]any, capabilities []string) {
-	reply["deviceKind"], reply["engine"], reply["modelMode"] = d.DeviceKind, d.Engine, d.ModelMode
+	reply["deviceKind"], reply["engine"] = d.DeviceKind, d.Engine
 	reply["capabilities"] = capabilities
+	if d.ModelMode != "" {
+		reply["modelMode"] = d.ModelMode
+	}
 	if d.EngineVersion != "" {
 		reply["engineVersion"] = d.EngineVersion
 	}
@@ -495,7 +502,11 @@ type standaloneEngine struct{ name string }
 func standalonePeerPort() EnginePort { return standaloneEngine{} }
 
 func (e standaloneEngine) Descriptor() EngineDescriptor {
-	return EngineDescriptor{DeviceKind: "agent", Engine: firstNonEmpty(e.name, "agent"), HistoryVersion: 1}
+	descriptor := EngineDescriptor{DeviceKind: "agent", Engine: firstNonEmpty(e.name, "agent"), HistoryVersion: 1}
+	if e.name == "paseo" {
+		descriptor.Capabilities = []string{subagentsCapability}
+	}
+	return descriptor
 }
 
 func (standaloneEngine) Call(_ context.Context, p EnginePeer, q rpc) (any, error) {
@@ -863,12 +874,12 @@ func (p *peer) queueWorkEvent(e workEvent) {
 }
 
 func (p *peer) decodeRPC(raw []byte, q *rpc) error {
-	if p.descriptor.StructuredErrors {
+	if p.descriptor.negotiatesCapabilities() {
 		if err := unpack(raw, &q.params); err != nil {
 			return err
 		}
-		if p.descriptor.DeviceKind == desktopKind && q.params["op"] == "subagents.trace" {
-			// Desktop traces use a numeric cursor. Keep it in the forwarded params.
+		if q.params["op"] == "subagents.trace" && (p.descriptor.DeviceKind == desktopKind || slices.Contains(p.descriptor.Capabilities, subagentsCapability)) {
+			// Trace cursors are numeric. Preserve them in the forwarded params.
 			q.ID, _ = q.params["id"].(string)
 			q.Chat, _ = q.params["chat"].(string)
 			q.Op = "subagents.trace"
@@ -902,7 +913,7 @@ func (p *peer) process() {
 			switch q.Op {
 			case "offer", "ice.candidate", "activate", "route.barrier":
 				target = p.transportOps
-			case "command.decide", "diagnostics.ping", "computer.stop":
+			case "command.decide", "diagnostics.ping", "computer.stop", "subagents.stop":
 				target = p.controls
 			case "models.sync", "models", "image.models":
 				target = p.catalogOps
@@ -912,16 +923,15 @@ func (p *peer) process() {
 			case "state", "run.get", "files.list", "files.read", "git.status", "git.diff",
 				"worktree.list", "worktree.mergePreview", "git.branches", "git.prStatus", "scripts.list",
 				"session.queueState", "session.overview", "session.search", "session.message", "session.locate",
-				"extensions.list", "extensions.get", "extensions.loaded", "projects.browse", "chat.attachment", "capabilities.get", "chat.generatedImage":
+				"extensions.list", "extensions.get", "extensions.loaded", "projects.browse", "chat.attachment", "capabilities.get", "chat.generatedImage",
+				"subagents.snapshot", "subagents.trace":
 				target = p.readOps
 			}
 			if p.descriptor.StructuredErrors {
 				switch q.Op {
-				case "ask_user", "chat.stop", "session.steer", "subagents.stop":
+				case "ask_user", "chat.stop", "session.steer":
 					target = p.controls
 				case "projects", "workspace-roots", "sessions.list", "history.page", "operation.status", "session.activity":
-					target = p.readOps
-				case "subagents.snapshot", "subagents.trace":
 					target = p.readOps
 				}
 			}
@@ -1084,7 +1094,7 @@ func (p *peer) validateImageSelection(value any) (map[string]any, error) {
 }
 
 func (p *peer) call(q rpc, route string) (any, error) {
-	return p.dispatch(q, route, standalonePeerPort())
+	return p.dispatch(q, route, standaloneEngine{name: p.a.engine})
 }
 
 func (p *peer) dispatch(q rpc, route string, port EnginePort) (any, error) {
@@ -1125,7 +1135,7 @@ func (p *peer) dispatch(q rpc, route string, port EnginePort) (any, error) {
 			return nil, &bridgeProblem{Code: "UNSUPPORTED", Message: "The companion supports bridge protocol 1",
 				BridgeProtocol: descriptor.BridgeProtocol, BridgeVersion: descriptor.BridgeVersion}
 		}
-		if descriptor.StructuredErrors {
+		if descriptor.negotiatesCapabilities() {
 			p.capabilities = descriptor.negotiate(q)
 			descriptor.describe(reply, p.capabilities)
 		}
@@ -1210,10 +1220,12 @@ func (p *peer) dispatch(q rpc, route string, port EnginePort) (any, error) {
 		return p.dispatchHistory(port, enginePeer, q)
 	}
 	value, err := port.Call(p.ctx, enginePeer, q)
-	if state, ok := value.(map[string]any); err == nil && ok && q.Op == "state" && descriptor.StructuredErrors {
+	if state, ok := value.(map[string]any); err == nil && ok && q.Op == "state" && descriptor.negotiatesCapabilities() {
 		descriptor.describe(state, enginePeer.Capabilities)
-		state["historyIntegrity"] = descriptor.HistoryVersion
-		state["historyUpdates"] = slices.Contains(enginePeer.Capabilities, "history.v2")
+		if descriptor.StructuredErrors {
+			state["historyIntegrity"] = descriptor.HistoryVersion
+			state["historyUpdates"] = slices.Contains(enginePeer.Capabilities, "history.v2")
+		}
 	}
 	return value, err
 }
@@ -1318,6 +1330,20 @@ func (p *peer) callStandalone(q rpc, route string) (any, error) {
 		return time.Now().UnixMilli(), nil
 	case "chat.stop":
 		return a.pi.call(p.ctx, "stop", map[string]any{"chat": q.Chat})
+	case "subagents.snapshot", "subagents.trace", "subagents.stop":
+		if a.engine != "paseo" {
+			return nil, errors.New("请先升级 iAgent 设备端")
+		}
+		if err := p.enginePeer(route).require(subagentsCapability); err != nil {
+			return nil, err
+		}
+		args := map[string]any{"chat": q.Chat}
+		for _, key := range []string{"childId", "rootTurnId", "cursor", "limit"} {
+			if value, ok := q.params[key]; ok {
+				args[key] = value
+			}
+		}
+		return a.pi.call(p.ctx, q.Op, args)
 	case "state":
 		chats, err := a.pi.call(p.ctx, "list", nil)
 		if err != nil {
@@ -1446,7 +1472,14 @@ func (p *peer) callStandalone(q rpc, route string) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		result, err := a.pi.call(p.ctx, "send", map[string]any{"chat": q.Chat, "turn": q.Turn, "text": strings.TrimSpace(q.Text), "attachments": q.Attachments, "model": q.Model, "group": q.Group, "key": key, "context": selected.Context, "maxOutput": selected.MaxOutput, "user": account.user, "sessionToken": account.token, "grantCheckedAt": catalog.checked.UnixMilli(), "modelInfo": selected, "resumeGoal": q.Op == "goal.resume", "approvePlan": q.Op == "plan.execute", "queued": q.Op == "session.deliver", "compact": q.Op == "session.compact", "rules": rules, "project": pr.ID, "workdir": pr.Path})
+		args := map[string]any{"chat": q.Chat, "turn": q.Turn, "text": strings.TrimSpace(q.Text), "attachments": q.Attachments, "model": q.Model, "group": q.Group, "key": key, "context": selected.Context, "maxOutput": selected.MaxOutput, "user": account.user, "sessionToken": account.token, "grantCheckedAt": catalog.checked.UnixMilli(), "modelInfo": selected, "resumeGoal": q.Op == "goal.resume", "approvePlan": q.Op == "plan.execute", "queued": q.Op == "session.deliver", "compact": q.Op == "session.compact", "rules": rules, "project": pr.ID, "workdir": pr.Path}
+		if a.engine == "paseo" {
+			args["catalog"] = choices
+			if pr.Worktree != nil {
+				args["worktreeBranch"] = pr.Worktree.Branch
+			}
+		}
+		result, err := a.pi.call(p.ctx, "send", args)
 		if err == nil {
 			a.stateChanged()
 		}

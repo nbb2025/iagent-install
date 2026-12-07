@@ -35,6 +35,7 @@ type piBridge struct {
 	wait   map[string]chan piResult
 	done   chan struct{}
 	ready  chan struct{}
+	events chan EngineEvent
 }
 
 type piWrite struct {
@@ -44,7 +45,7 @@ type piWrite struct {
 }
 
 func newPiBridge(in io.WriteCloser, abort func()) *piBridge {
-	p := &piBridge{in: in, writes: make(chan piWrite), wait: make(map[string]chan piResult), done: make(chan struct{}), ready: make(chan struct{})}
+	p := &piBridge{in: in, writes: make(chan piWrite), wait: make(map[string]chan piResult), done: make(chan struct{}), ready: make(chan struct{}), events: make(chan EngineEvent, 32)}
 	go p.writeStdin(abort)
 	return p
 }
@@ -177,6 +178,13 @@ func startPi(ctx context.Context, entry, dir, api, web, computer string, changed
 				p.mu.Lock()
 				jobs[q.Value.ID] = stop
 				p.mu.Unlock()
+				if q.Value.Subagent != nil {
+					id := q.Value.ID
+					q.Value.approval = &toolApprovalObserver{changed: func(pending bool) {
+						line, _ := json.Marshal(map[string]any{"op": "tool.approval", "id": id, "pending": pending})
+						_ = p.write(toolsCtx, line)
+					}}
+				}
 				go func(input toolInput) {
 					defer stop()
 					v, err := tool(job, input)
@@ -214,6 +222,20 @@ func startPi(ctx context.Context, entry, dir, api, web, computer string, changed
 				if json.Unmarshal(scanner.Bytes(), &event) == nil {
 					delta(event.Value)
 				}
+			case "subagents.changed":
+				var event struct {
+					Value struct {
+						Chat, Generation string
+						Revision         uint64
+					}
+				}
+				if json.Unmarshal(scanner.Bytes(), &event) == nil && event.Value.Chat != "" && event.Value.Generation != "" {
+					value := map[string]any{"chat": event.Value.Chat, "generation": event.Value.Generation, "revision": event.Value.Revision}
+					select {
+					case p.events <- EngineEvent{Name: r.Event, Capability: subagentsCapability, Value: value}:
+					case <-toolsCtx.Done():
+					}
+				}
 			default:
 				p.mu.Lock()
 				ch := p.wait[r.ID]
@@ -231,6 +253,7 @@ func startPi(ctx context.Context, entry, dir, api, web, computer string, changed
 		_ = cmd.Wait()
 		p.mu.Lock()
 		clear(p.wait)
+		close(p.events)
 		close(p.done)
 		p.mu.Unlock()
 	}()
