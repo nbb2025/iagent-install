@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -179,48 +181,382 @@ func openCodexStore(dir string, create bool) (*store, error) {
 	return s, err
 }
 
-var codexVersionPattern = regexp.MustCompile(`^codex-cli ([0-9]+)\.([0-9]+)\.([0-9]+)$`)
+var codexVersionPattern = regexp.MustCompile(`^codex-cli ([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+][0-9A-Za-z.-]+)?$`)
 
 func resolveCodexBinary() (string, error) {
-	basename := "codex"
-	if runtime.GOOS == "windows" {
-		basename += ".exe"
+	home, _ := os.UserHomeDir()
+	pathDirs := filepath.SplitList(os.Getenv("PATH"))
+	extraDirs := codexExtraBinaryDirs(runtime.GOOS, home, os.Getenv)
+	bin, err := resolveCodexBinaryFor(runtime.GOOS, runtime.GOARCH, pathDirs, extraDirs, codexTrustedExecutableDir, codexTrustedOwner)
+	if err == nil || runtime.GOOS != "windows" {
+		return bin, err
 	}
-	dirs := filepath.SplitList(os.Getenv("PATH"))
-	user, _ := os.UserHomeDir()
-	if user != "" {
-		dirs = append(dirs, filepath.Join(user, ".local", "bin"),
-			filepath.Join(user, ".codex", "packages", "standalone", "current", "bin"), filepath.Join(user, ".cargo", "bin"))
-	}
-	if runtime.GOOS == "windows" {
-		for _, root := range []string{os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA")} {
-			if filepath.IsAbs(root) {
-				dirs = append(dirs, filepath.Join(root, "Programs", "Codex"), filepath.Join(root, "OpenAI", "Codex"),
-					filepath.Join(root, "Microsoft", "WinGet", "Links"), filepath.Join(root, "npm", "node_modules", "@openai", "codex", "bin"))
+	editorDirs := codexWindowsExtensionDirs(home, runtime.GOARCH, codexTrustedExecutableDir)
+	return resolveCodexBinaryFor(runtime.GOOS, runtime.GOARCH, nil, editorDirs, codexTrustedExecutableDir, codexTrustedOwner)
+}
+
+func codexExtraBinaryDirs(goos, home string, getenv func(string) string) []string {
+	var dirs []string
+	add := func(root string, subdirs ...string) {
+		if filepath.IsAbs(root) {
+			for _, subdir := range subdirs {
+				dirs = append(dirs, filepath.Join(root, filepath.FromSlash(subdir)))
 			}
 		}
-	} else {
-		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 	}
-	for _, dir := range dirs {
+	add(home, ".local/bin", ".codex/packages/standalone/current/bin", ".cargo/bin")
+	if goos != "windows" {
+		return append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
+	}
+	add(home, ".bun/bin", ".bun/install/global", "scoop/shims", "scoop/apps/codex/current", "scoop/apps/codex/current/bin")
+	local, roaming := getenv("LOCALAPPDATA"), getenv("APPDATA")
+	add(local, "Programs/Codex", "Programs/Codex/resources", "OpenAI/Codex")
+	add(roaming, "OpenAI/Codex")
+	add(local, "Microsoft/WinGet/Links", "pnpm")
+	add(roaming, "npm")
+	add(getenv("ProgramFiles"), "OpenAI/Codex", "Codex")
+	add(local, "npm")
+	add(roaming, "Programs/Codex", "Microsoft/WinGet/Links")
+	return dirs
+}
+
+func codexWindowsExtensionDirs(home, goarch string, trustedDir func(string) bool) []string {
+	const prefix = "openai.chatgpt-"
+	type extension struct {
+		path    string
+		version [3]int
+	}
+	var extensions []extension
+	for _, editor := range []string{".vscode", ".cursor"} {
+		root := filepath.Join(home, editor, "extensions")
+		if !filepath.IsAbs(root) || !trustedDir(root) {
+			continue
+		}
+		entries, _ := os.ReadDir(root)
+		for _, entry := range entries {
+			suffix, ok := strings.CutPrefix(strings.ToLower(entry.Name()), prefix)
+			if !ok {
+				continue
+			}
+			version, _, _ := strings.Cut(suffix, "-")
+			found := extension{path: filepath.Join(root, entry.Name(), "bin")}
+			for i, part := range strings.SplitN(version, ".", len(found.version)) {
+				found.version[i], _ = strconv.Atoi(part)
+			}
+			extensions = append(extensions, found)
+		}
+	}
+	slices.SortFunc(extensions, func(a, b extension) int {
+		if order := slices.Compare(b.version[:], a.version[:]); order != 0 {
+			return order
+		}
+		return strings.Compare(b.path, a.path)
+	})
+	platforms := []string{"windows-x86_64"}
+	if goarch == "arm64" {
+		platforms = []string{"windows-aarch64", "windows-x86_64"}
+	}
+	var dirs []string
+	for _, platform := range platforms {
+		for _, ext := range extensions {
+			dirs = append(dirs, filepath.Join(ext.path, platform))
+		}
+	}
+	return dirs
+}
+
+type codexVendorTarget struct {
+	pkg, triple string
+}
+
+func codexVendorTargets(goos, goarch string) []codexVendorTarget {
+	windowsX64 := codexVendorTarget{"codex-win32-x64", "x86_64-pc-windows-msvc"}
+	switch goos + "/" + goarch {
+	case "windows/amd64":
+		return []codexVendorTarget{windowsX64}
+	case "windows/arm64":
+		return []codexVendorTarget{{"codex-win32-arm64", "aarch64-pc-windows-msvc"}, windowsX64}
+	case "darwin/arm64":
+		return []codexVendorTarget{{"codex-darwin-arm64", "aarch64-apple-darwin"}}
+	case "darwin/amd64":
+		return []codexVendorTarget{{"codex-darwin-x64", "x86_64-apple-darwin"}}
+	case "linux/arm64":
+		return []codexVendorTarget{{"codex-linux-arm64", "aarch64-unknown-linux-musl"}, {"codex-linux-arm64", "aarch64-unknown-linux-gnu"}}
+	case "linux/amd64":
+		return []codexVendorTarget{{"codex-linux-x64", "x86_64-unknown-linux-musl"}, {"codex-linux-x64", "x86_64-unknown-linux-gnu"}}
+	default:
+		return nil
+	}
+}
+
+type codexBinaryResolver struct {
+	goos, exeName string
+	targets       []codexVendorTarget
+	trustedDir    func(string) bool
+	trustedFile   func(os.FileInfo) bool
+}
+
+func resolveCodexBinaryFor(goos, goarch string, pathDirs, extraDirs []string, trustedDir func(string) bool, trustedFile func(os.FileInfo) bool) (string, error) {
+	r := codexBinaryResolver{
+		goos:        goos,
+		exeName:     "codex",
+		targets:     codexVendorTargets(goos, goarch),
+		trustedDir:  trustedDir,
+		trustedFile: trustedFile,
+	}
+	if goos == "windows" {
+		r.exeName = "codex.exe"
+	}
+	seen := make(map[string]bool)
+	for _, dir := range slices.Concat(pathDirs, extraDirs) {
 		if !filepath.IsAbs(dir) {
 			continue
 		}
-		// Look through absolute PATH entries ourselves so cwd-relative PATH
-		// entries or wrapper shell aliases never become service executables.
-		if !codexTrustedExecutableDir(dir) {
+		dir = filepath.Clean(dir)
+		key := dir
+		if goos == "windows" {
+			key = strings.ToLower(key)
+		}
+		if seen[key] {
 			continue
 		}
-		bin, err := filepath.EvalSymlinks(filepath.Join(dir, basename))
-		if err != nil || !filepath.IsAbs(bin) || !codexTrustedExecutableDir(filepath.Dir(bin)) {
-			continue
-		}
-		info, err := os.Stat(bin)
-		if err == nil && info.Mode().IsRegular() && codexTrustedOwner(info) && (runtime.GOOS == "windows" || (info.Mode().Perm()&0111 != 0 && info.Mode().Perm()&0022 == 0)) {
-			return bin, nil
+		seen[key] = true
+		if trustedDir(dir) {
+			if bin := r.binaryInDir(dir); bin != "" {
+				return bin, nil
+			}
 		}
 	}
 	return "", codexProblem("CODEX_NOT_FOUND", "The Codex CLI was not found on a trusted absolute PATH")
+}
+
+func (r codexBinaryResolver) binaryInDir(dir string) string {
+	path := filepath.Join(dir, r.exeName)
+	bin, info := r.trustedRegularFile(path)
+	if r.isNativeBinary(bin, info) {
+		return bin
+	}
+	if r.goos != "windows" {
+		if bin == "" {
+			return ""
+		}
+		if codexJavaScriptPath(bin) {
+			return r.packageBinary(filepath.Dir(filepath.Dir(bin)))
+		}
+		return r.shimBinary(dir, path)
+	}
+	for _, name := range []string{"codex.cmd", "codex.ps1", "codex.shim"} {
+		if bin := r.shimBinary(dir, filepath.Join(dir, name)); bin != "" {
+			return bin
+		}
+	}
+	scopes := []string{
+		filepath.Join(dir, "node_modules", "@openai"),
+		filepath.Join(dir, "global", "5", "node_modules", "@openai"),
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "codex.bunx")); err == nil {
+		scopes = append(scopes, filepath.Join(filepath.Dir(dir), "install", "global", "node_modules", "@openai"))
+	}
+	for _, scope := range scopes {
+		if bin := r.packageBinary(filepath.Join(scope, "codex")); bin != "" {
+			return bin
+		}
+		// The platform package can also be installed without the launcher.
+		for _, target := range r.targets {
+			if bin := r.vendorBinary(filepath.Join(scope, target.pkg), target.triple); bin != "" {
+				return bin
+			}
+		}
+	}
+	return ""
+}
+
+func (r codexBinaryResolver) packageBinary(pkgDir string) string {
+	// pnpm links the package into a virtual store beside its dependencies.
+	if !filepath.IsAbs(pkgDir) || !r.trustedDir(pkgDir) {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(pkgDir); err == nil && filepath.IsAbs(resolved) {
+		pkgDir = resolved
+	}
+	for _, target := range r.targets {
+		for _, dir := range []string{
+			filepath.Join(pkgDir, "node_modules", "@openai", target.pkg),
+			filepath.Join(filepath.Dir(pkgDir), target.pkg),
+			pkgDir,
+		} {
+			if bin := r.vendorBinary(dir, target.triple); bin != "" {
+				return bin
+			}
+		}
+	}
+	return r.nativeBinary(filepath.Join(pkgDir, "bin", r.exeName))
+}
+
+func (r codexBinaryResolver) vendorBinary(pkgDir, triple string) string {
+	for _, subdir := range []string{"codex", "bin"} {
+		if bin := r.nativeBinary(filepath.Join(pkgDir, "vendor", triple, subdir, r.exeName)); bin != "" {
+			return bin
+		}
+	}
+	return ""
+}
+
+func (r codexBinaryResolver) trustedRegularFile(path string) (string, os.FileInfo) {
+	if !filepath.IsAbs(path) {
+		return "", nil
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || !filepath.IsAbs(resolved) || !r.trustedDir(filepath.Dir(resolved)) {
+		return "", nil
+	}
+	if dir := filepath.Dir(path); dir != filepath.Dir(resolved) && !r.trustedDir(dir) {
+		return "", nil
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() || !r.trustedFile(info) {
+		return "", nil
+	}
+	return resolved, info
+}
+
+func (r codexBinaryResolver) nativeBinary(path string) string {
+	bin, info := r.trustedRegularFile(path)
+	if r.isNativeBinary(bin, info) {
+		return bin
+	}
+	return ""
+}
+
+func (r codexBinaryResolver) isNativeBinary(path string, info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	name := filepath.Base(path)
+	if r.goos == "windows" {
+		name = strings.ToLower(name)
+	} else if perm := info.Mode().Perm(); perm&0111 == 0 || perm&0022 != 0 {
+		return false
+	}
+	ext := filepath.Ext(r.exeName)
+	if name != r.exeName && !slices.ContainsFunc(r.targets, func(target codexVendorTarget) bool {
+		return name == "codex-"+target.triple+ext
+	}) {
+		return false
+	}
+	if r.goos == "windows" {
+		// Scoop and Bun can put compiled launchers on PATH.
+		stem := strings.TrimSuffix(path, filepath.Ext(path))
+		for _, suffix := range []string{".shim", ".bunx"} {
+			if _, err := os.Lstat(stem + suffix); !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+		}
+	}
+	return codexNativeHeader(path, r.goos)
+}
+
+func codexNativeHeader(path, goos string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if goos == "windows" {
+		var dos [64]byte
+		if _, err := io.ReadFull(f, dos[:]); err != nil || string(dos[:2]) != "MZ" {
+			return false
+		}
+		var signature [4]byte
+		offset := binary.LittleEndian.Uint32(dos[60:])
+		_, err := f.ReadAt(signature[:], int64(offset))
+		return err == nil && string(signature[:]) == "PE\x00\x00"
+	}
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return false
+	}
+	if goos == "darwin" {
+		switch binary.BigEndian.Uint32(magic[:]) {
+		case 0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xcafebabf:
+			return true // Mach-O, including universal binaries.
+		}
+		return false
+	}
+	return string(magic[:]) == "\x7fELF"
+}
+
+func codexJavaScriptPath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".js", ".mjs", ".cjs":
+		return true
+	default:
+		return false
+	}
+}
+
+var codexShimArgument = regexp.MustCompile(`"[^"\r\n]*"|'[^'\r\n]*'|[^"'&|<>();[:space:]]+`)
+
+func (r codexBinaryResolver) shimBinary(dir, path string) string {
+	shim, _ := r.trustedRegularFile(path)
+	if shim == "" {
+		return ""
+	}
+	f, err := os.Open(shim)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 16<<10))
+	if err != nil {
+		return ""
+	}
+	content := strings.TrimPrefix(string(data), "\ufeff")
+	if r.goos != "windows" && !strings.HasPrefix(content, "#!") {
+		return ""
+	}
+	if filepath.Ext(path) == ".shim" {
+		for _, line := range strings.Split(content, "\n") {
+			key, value, ok := strings.Cut(line, "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "path") {
+				return r.shimTarget(dir, strings.Trim(strings.TrimSpace(value), `"'`))
+			}
+		}
+		return ""
+	}
+	for _, arg := range codexShimArgument.FindAllString(content, -1) {
+		if bin := r.shimTarget(dir, strings.Trim(strings.TrimPrefix(arg, "@"), `"'`)); bin != "" {
+			return bin
+		}
+	}
+	return ""
+}
+
+func (r codexBinaryResolver) shimTarget(dir, arg string) string {
+	if r.goos == "windows" {
+		arg = strings.ReplaceAll(arg, `\`, "/")
+	}
+	lower := strings.ToLower(arg)
+	for _, prefix := range []string{"%dp0%", "%~dp0", "$basedir/", "$psscriptroot/"} {
+		if strings.HasPrefix(lower, prefix) {
+			arg = filepath.Join(dir, filepath.FromSlash(strings.TrimLeft(arg[len(prefix):], "/")))
+			break
+		}
+	}
+	target := filepath.FromSlash(arg)
+	if !filepath.IsAbs(target) {
+		if strings.HasPrefix(target, string(filepath.Separator)) || (len(target) > 1 && target[1] == ':') {
+			return ""
+		}
+		target = filepath.Join(dir, target)
+	}
+	switch strings.ToLower(filepath.Base(target)) {
+	case "codex.js", "codex.mjs", "codex.cjs":
+		return r.packageBinary(filepath.Dir(filepath.Dir(target)))
+	case r.exeName:
+		return r.nativeBinary(target)
+	}
+	return ""
 }
 
 func codexTrustedExecutableDir(dir string) bool {

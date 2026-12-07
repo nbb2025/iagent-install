@@ -861,6 +861,23 @@ func (p *peer) queueWorkEvent(e workEvent) {
 		}
 	}
 }
+
+func (p *peer) decodeRPC(raw []byte, q *rpc) error {
+	if p.descriptor.StructuredErrors {
+		if err := unpack(raw, &q.params); err != nil {
+			return err
+		}
+		if p.descriptor.DeviceKind == desktopKind && q.params["op"] == "subagents.trace" {
+			// Desktop traces use a numeric cursor. Keep it in the forwarded params.
+			q.ID, _ = q.params["id"].(string)
+			q.Chat, _ = q.params["chat"].(string)
+			q.Op = "subagents.trace"
+			return nil
+		}
+	}
+	return unpack(raw, q)
+}
+
 func (p *peer) process() {
 	for {
 		select {
@@ -873,11 +890,7 @@ func (p *peer) process() {
 				return
 			}
 			var q rpc
-			if unpack(raw, &q) != nil || q.ID == "" || len(q.ID) > 100 {
-				p.close()
-				return
-			}
-			if p.descriptor.StructuredErrors && unpack(raw, &q.params) != nil {
+			if p.decodeRPC(raw, &q) != nil || q.ID == "" || len(q.ID) > 100 {
 				p.close()
 				return
 			}
@@ -904,9 +917,11 @@ func (p *peer) process() {
 			}
 			if p.descriptor.StructuredErrors {
 				switch q.Op {
-				case "ask_user", "chat.stop", "session.steer":
+				case "ask_user", "chat.stop", "session.steer", "subagents.stop":
 					target = p.controls
 				case "projects", "workspace-roots", "sessions.list", "history.page", "operation.status", "session.activity":
+					target = p.readOps
+				case "subagents.snapshot", "subagents.trace":
 					target = p.readOps
 				}
 			}

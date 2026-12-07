@@ -41,10 +41,10 @@ type terminalInput struct {
 }
 
 type workTerminal struct {
-	id, project, projectName, scriptName string
-	pty                                  terminalDevice
-	cancel                               context.CancelFunc
-	done                                 chan struct{}
+	id, project, projectName, scriptName, projectPath string
+	pty                                               terminalDevice
+	cancel                                            context.CancelFunc
+	done                                              chan struct{}
 
 	mu     sync.Mutex
 	buffer []byte
@@ -409,7 +409,8 @@ func (a *agent) openTerminalLocked(q rpc, pr project) (*workTerminal, error) {
 	if evicted != nil {
 		a.forgetTerminalLocked(evicted)
 	}
-	t := &workTerminal{id: q.Terminal, project: pr.ID, projectName: pr.Name, scriptName: q.ScriptName, pty: pt, cancel: cancel, done: make(chan struct{}), peers: make(map[*peer]struct{})}
+	t := &workTerminal{id: q.Terminal, project: pr.ID, projectName: pr.Name, scriptName: q.ScriptName, projectPath: dir,
+		pty: pt, cancel: cancel, done: make(chan struct{}), peers: make(map[*peer]struct{})}
 	if a.terminals == nil {
 		a.terminals = make(map[string]*workTerminal)
 	}
@@ -431,25 +432,32 @@ func (p *peer) attachTerminal(q rpc, pr project) (*workTerminal, error) {
 	if a.terminalPaused[pr.ID] {
 		return nil, errors.New("工作树正在移除，请稍后重试")
 	}
-	pr, err := a.projects.project(pr.ID)
-	if err != nil {
-		return nil, err
+	// Desktop authorizes the supplied project and root on each bridge request.
+	if p.descriptor.DeviceKind != desktopKind {
+		current, err := a.projects.project(pr.ID)
+		if err != nil {
+			return nil, err
+		}
+		pr = current
 	}
 	t := a.terminals[q.Terminal]
-	if t != nil && t.project != pr.ID {
-		return nil, errors.New("终端属于另一个项目")
-	}
-	if t != nil && t.retiring {
-		return nil, errors.New("终端正在回收，请重新连接或新建终端")
+	if t != nil {
+		if err := p.checkTerminalProject(t, pr); err != nil {
+			return nil, err
+		}
+		if t.retiring {
+			return nil, errors.New("终端正在回收，请重新连接或新建终端")
+		}
 	}
 	if t == nil {
 		if q.Op == "terminal.attach" {
 			return nil, errTerminalMissing
 		}
-		t, err = a.openTerminalLocked(q, pr)
+		opened, err := a.openTerminalLocked(q, pr)
 		if err != nil {
 			return nil, err
 		}
+		t = opened
 	}
 	if t.peers == nil {
 		t.peers = make(map[*peer]struct{})
@@ -581,19 +589,35 @@ func (a *agent) listTerminals() []terminalSummary {
 }
 
 func (p *peer) closeTerminal(q rpc) error {
-	if len(q.Terminal) != 36 {
+	return p.closeTerminalByID(q.Terminal, project{ID: q.Project})
+}
+
+func (p *peer) checkTerminalProject(terminal *workTerminal, pr project) error {
+	if terminal.project != pr.ID {
+		return errors.New("终端属于另一个项目")
+	}
+	if p.descriptor.DeviceKind == desktopKind && pr.Path != "" && pathKey(terminal.projectPath) != pathKey(pr.Path) {
+		return newBridgeError("FORBIDDEN", "The terminal belongs to another workspace root")
+	}
+	return nil
+}
+
+func (p *peer) closeTerminalByID(id string, pr project) error {
+	if len(id) != 36 {
 		return errors.New("终端标识无效")
 	}
 	a := p.a
 	a.workMu.Lock()
-	terminal := a.terminals[q.Terminal]
+	terminal := a.terminals[id]
 	if terminal == nil {
 		a.workMu.Unlock()
 		return nil // A retry after a successful close is harmless.
 	}
-	if q.Project != "" && terminal.project != q.Project {
-		a.workMu.Unlock()
-		return errors.New("终端属于另一个项目")
+	if pr.ID != "" {
+		if err := p.checkTerminalProject(terminal, pr); err != nil {
+			a.workMu.Unlock()
+			return err
+		}
 	}
 	terminal.retireLocked()
 	a.workMu.Unlock()
@@ -625,12 +649,12 @@ func (p *peer) terminalRPC(q rpc, pr project) (any, error) {
 	}
 	if !attached {
 		if q.Op == "terminal.close" {
-			return nil, p.closeTerminal(q)
+			return nil, p.closeTerminalByID(q.Terminal, pr)
 		}
 		return nil, errors.New("请先连接终端")
 	}
-	if t.project != pr.ID {
-		return nil, errors.New("终端属于另一个项目")
+	if err := p.checkTerminalProject(t, pr); err != nil {
+		return nil, err
 	}
 	switch q.Op {
 	case "terminal.read":

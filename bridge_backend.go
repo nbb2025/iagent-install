@@ -27,6 +27,7 @@ var bridgeV1Capabilities = []string{
 	"sessions.list", "sessions.organize", "history.v2", "turn.send", "turn.queue", "turn.steer",
 	"turn.stop", "approval.tool", "approval.ask", "workspace.roots", "files.read", "files.write",
 	"git.review", "git.write", "media.generated", "media.upload", "model.desktop-config",
+	"terminal.pty", "subagents.v1",
 }
 
 func bridgeIntersection(main, web []string) []string {
@@ -61,6 +62,9 @@ var bridgeOperations = map[string]bridgeOperation{
 	"session.queue":       {capability: "turn.queue"},
 	"session.steer":       {capability: "turn.steer"},
 	"chat.stop":           {capability: "turn.stop"},
+	"subagents.snapshot":  {capability: "subagents.v1"},
+	"subagents.trace":     {capability: "subagents.v1"},
+	"subagents.stop":      {capability: "subagents.v1"},
 	"command.decide":      {capability: "approval.tool"},
 	"ask_user":            {capability: "approval.ask"},
 	"chat.generatedImage": {capability: "media.generated"},
@@ -80,6 +84,13 @@ var bridgeOperations = map[string]bridgeOperation{
 	"git.stage":           {"git.write", "git-write"},
 	"git.unstage":         {"git.write", "git-write"},
 	"git.commit":          {"git.write", "git-write"},
+	"terminal.list":       {capability: "terminal.pty"},
+	"terminal.open":       {capability: "terminal.pty", rootAccess: "write"},
+	"terminal.attach":     {capability: "terminal.pty", rootAccess: "write"},
+	"terminal.read":       {capability: "terminal.pty", rootAccess: "write"},
+	"terminal.input":      {capability: "terminal.pty", rootAccess: "write"},
+	"terminal.resize":     {capability: "terminal.pty", rootAccess: "write"},
+	"terminal.close":      {capability: "terminal.pty", rootAccess: "write"},
 }
 
 type bridgeBackend struct {
@@ -103,6 +114,7 @@ func (b *bridgeBackend) Descriptor() EngineDescriptor {
 }
 
 func (b *bridgeBackend) Detach(peer EnginePeer) {
+	peer.transport.detachTerminals()
 	// A replacement transport can already have queued events for this peer ID.
 	b.agent.mu.Lock()
 	defer b.agent.mu.Unlock()
@@ -155,7 +167,21 @@ func (b *bridgeBackend) Call(ctx context.Context, p EnginePeer, q rpc) (any, err
 	peer := bridgePeerIdentity{OwnerID: p.OwnerID, PeerID: p.PeerID}
 	ctx, cancel := context.WithTimeout(ctx, bridgeRequestTimeout)
 	defer cancel()
-	if op.rootAccess != "" {
+	switch {
+	case q.Op == "terminal.list":
+		return b.agent.listTerminals(), nil
+	case q.Op == "terminal.close" && q.Project == "":
+		return nil, p.transport.closeTerminal(q)
+	case op.capability == "terminal.pty":
+		root, err := b.workspaceRoot(ctx, peer, q.Project, q.RootID, op.rootAccess)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return p.transport.terminalRPC(q, project{ID: q.Project, Name: root.Name, Path: root.Path})
+	case op.rootAccess != "":
 		return b.workspace(ctx, peer, q, op.rootAccess)
 	}
 	params := bridgeParams(q)
@@ -166,6 +192,17 @@ func (b *bridgeBackend) Call(ctx context.Context, p EnginePeer, q rpc) (any, err
 		if !bridgeIdentifier(q.ExpectedTurnID) {
 			return nil, newBridgeError("INVALID_ARGUMENT", "Steering requires expectedTurnId")
 		}
+	case "subagents.snapshot", "subagents.trace", "subagents.stop":
+		if !bridgeIdentifier(q.Chat) {
+			return nil, newBridgeError("INVALID_ARGUMENT", "Subagent requests require a valid chat")
+		}
+		child, provided := params["childId"]
+		if q.Op == "subagents.trace" || (q.Op == "subagents.stop" && provided) {
+			if id, ok := child.(string); !ok || !bridgeIdentifier(id) {
+				return nil, newBridgeError("INVALID_ARGUMENT", "Subagent requests require a valid childId")
+			}
+		}
+		params["chat"] = q.Chat
 	case "chat.generatedImage":
 		return b.generatedImage(ctx, peer, q)
 	}
@@ -178,8 +215,13 @@ func (b *bridgeBackend) Call(ctx context.Context, p EnginePeer, q rpc) (any, err
 		return nil, err
 	}
 	if q.Op == "state" {
-		if _, ok := value.(map[string]any); !ok {
+		state, ok := value.(map[string]any)
+		if !ok {
 			return nil, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop state")
+		}
+		if slices.Contains(p.Capabilities, "terminal.pty") {
+			state["terminalList"] = true
+			state["terminalCommands"] = true
 		}
 	}
 	return value, nil
@@ -307,7 +349,7 @@ var bridgeEvents = map[string]string{
 	"state.changed": "", "session.activity": "sessions.list", "fs": "files.read",
 	"history.changed": "history.v2", "history.update": "history.v2", "history.reset": "history.v2",
 	"turn.timing": "turn.send", "command.receipt": "approval.tool", "approval.receipt": "approval.tool",
-	"ask_user": "approval.ask", "chat.delta": "turn.send", "invalidate": "",
+	"ask_user": "approval.ask", "chat.delta": "turn.send", "subagents.changed": "subagents.v1", "invalidate": "",
 }
 
 func (b *bridgeBackend) emit(e EngineEvent) {
@@ -352,31 +394,51 @@ func (b *bridgeBackend) event(event bridgeEvent) {
 type bridgeRoot struct {
 	Path       string          `json:"rootPath"`
 	ID         string          `json:"rootId"`
+	Name       string          `json:"name,omitempty"`
+	Writable   *bool           `json:"writable,omitempty"`
 	Revision   json.RawMessage `json:"revision"`
 	Generation string          `json:"generation"`
 }
 
-func (b *bridgeBackend) workspace(ctx context.Context, peer bridgePeerIdentity, q rpc, access string) (any, error) {
-	if !bridgeIdentifier(q.Project) || (q.RootID != "" && !bridgeIdentifier(q.RootID)) {
-		return nil, newBridgeError("INVALID_ARGUMENT", "Invalid workspace project or root")
+func (b *bridgeBackend) workspaceRoot(ctx context.Context, peer bridgePeerIdentity, projectID, rootID, access string) (bridgeRoot, error) {
+	if !bridgeIdentifier(projectID) || (rootID != "" && !bridgeIdentifier(rootID)) {
+		return bridgeRoot{}, newBridgeError("INVALID_ARGUMENT", "Invalid workspace project or root")
 	}
-	params := map[string]any{"project": q.Project, "access": access}
-	if q.RootID != "" {
-		params["rootId"] = q.RootID
+	// Main resolves the project's primary root when rootId is omitted.
+	params := map[string]any{"project": projectID, "access": access}
+	if rootID != "" {
+		params["rootId"] = rootID
 	}
 	raw, err := b.ipc.call(ctx, peer, "workspace.resolveRoot", params)
 	if err != nil {
-		return nil, err
+		return bridgeRoot{}, err
 	}
 	var grant bridgeRoot
 	if json.Unmarshal(raw, &grant) != nil {
-		return nil, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop workspace authorization")
+		return bridgeRoot{}, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop workspace authorization")
 	}
-	if grant.Generation != b.ipc.generation || (q.RootID != "" && grant.ID != q.RootID) {
-		return nil, newBridgeError("STALE", "The workspace authorization has changed")
+	if grant.Generation != b.ipc.generation || (rootID != "" && grant.ID != rootID) {
+		return bridgeRoot{}, newBridgeError("STALE", "The workspace authorization has changed")
 	}
 	if grant.Path == "" || !bridgeIdentifier(grant.ID) || len(grant.Revision) == 0 || bytes.Equal(grant.Revision, []byte("null")) {
-		return nil, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop workspace authorization")
+		return bridgeRoot{}, newBridgeError("DESKTOP_UNAVAILABLE", "Invalid desktop workspace authorization")
+	}
+	if (access == "write" || access == "git-write") && grant.Writable != nil && !*grant.Writable {
+		return bridgeRoot{}, newBridgeError("FORBIDDEN", "The workspace root is read-only")
+	}
+	path, err := canonical(grant.Path)
+	if err != nil || pathKey(path) != pathKey(grant.Path) {
+		return bridgeRoot{}, newBridgeError("FORBIDDEN", "The authorized workspace is unavailable")
+	}
+	grant.Path = path
+	grant.Name = firstNonEmpty(grant.Name, filepath.Base(path))
+	return grant, nil
+}
+
+func (b *bridgeBackend) workspace(ctx context.Context, peer bridgePeerIdentity, q rpc, access string) (any, error) {
+	grant, err := b.workspaceRoot(ctx, peer, q.Project, q.RootID, access)
+	if err != nil {
+		return nil, err
 	}
 
 	unlock, err := b.agent.lockGit(ctx)
@@ -384,11 +446,7 @@ func (b *bridgeBackend) workspace(ctx context.Context, peer bridgePeerIdentity, 
 		return nil, err
 	}
 	defer unlock()
-	path, err := canonical(grant.Path)
-	if err != nil || pathKey(path) != pathKey(grant.Path) {
-		return nil, newBridgeError("FORBIDDEN", "The authorized workspace is unavailable")
-	}
-	project := project{ID: q.Project, Path: path}
+	project := project{ID: q.Project, Path: grant.Path}
 	root, err := projectRoot(project)
 	if err != nil {
 		return nil, newBridgeError("FORBIDDEN", "The authorized workspace moved")

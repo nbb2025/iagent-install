@@ -160,9 +160,12 @@ func TestBridgeFramesAndContract(t *testing.T) {
 		}
 	}
 	bridgeTestJSON(t, raw, &fixture)
+	legacyCapabilities := slices.DeleteFunc(slices.Clone(bridgeV1Capabilities), func(capability string) bool {
+		return capability == "terminal.pty" || capability == "subagents.v1"
+	})
 	if fixture.Version != bridgeProtocol || fixture.Framing.MaxFrameBytes != bridgeFrameMax ||
 		fixture.Framing.HelloDeadlineMs != int(bridgeHandshakeTimeout.Milliseconds()) ||
-		!slices.Equal(fixture.Capabilities, bridgeV1Capabilities) || !slices.Equal(fixture.IPC.HelloOK.Capabilities, bridgeV1Capabilities) ||
+		!slices.Equal(fixture.Capabilities, legacyCapabilities) || !slices.Equal(fixture.IPC.HelloOK.Capabilities, legacyCapabilities) ||
 		!slices.Equal(fixture.ErrorCodes, []string{"INVALID_ARGUMENT", "NOT_FOUND", "FORBIDDEN", "CONFLICT", "BUSY",
 			"UNSUPPORTED", "STALE", "DESKTOP_UNAVAILABLE", "MODEL_NOT_CONFIGURED"}) {
 		t.Fatalf("fixture does not match the v1 protocol: %+v", fixture)
@@ -646,6 +649,7 @@ func TestBridgeRPCNegotiationAndForwarding(t *testing.T) {
 		"media.upload", "model.desktop-config"}
 	if !reflect.DeepEqual(value["capabilities"], bridgeTestValues(want)) ||
 		len(bridgeIntersection(mainCaps, []string{})) != 0 ||
+		len(bridgeIntersection([]string{"sessions.list"}, []string{"terminal.pty", "subagents.v1"})) != 0 ||
 		!slices.Equal(bridgeIntersection(mainCaps, nil), bridgeV1Capabilities) {
 		t.Fatalf("incorrect negotiated capabilities: %#v", value["capabilities"])
 	}
@@ -667,6 +671,7 @@ func TestBridgeRPCNegotiationAndForwarding(t *testing.T) {
 	if first.Op == "state" {
 		state := reply["value"].(map[string]any)
 		if !reflect.DeepEqual(state["capabilities"], bridgeTestValues(want)) || state["rootPath"] != nil ||
+			state["terminalList"] != nil || state["terminalCommands"] != nil ||
 			state["deviceKind"] != desktopKind || state["modelMode"] != "desktop-config" {
 			t.Fatalf("bad bridge state: %#v", state)
 		}
@@ -710,13 +715,98 @@ func TestBridgeRPCNegotiationAndForwarding(t *testing.T) {
 			}
 		}
 	}
-	for _, op := range []string{"terminal.open", "agent.upgrade", "git.checkout", "git.prStatus",
+	for _, op := range []string{"terminal.open", "subagents.snapshot", "agent.upgrade", "git.checkout", "git.prStatus",
 		"worktree.create", "scripts.list", "extensions.list", "sessions.create", "workspace.resolveRoot", "shutdown"} {
 		p.send(map[string]any{"id": op, "op": op})
 		p.expectCode(op, "UNSUPPORTED")
 	}
 	p.send(map[string]any{"id": "bad-steer", "op": "session.steer"})
 	p.expectCode("bad-steer", "INVALID_ARGUMENT")
+	h.shutdown()
+}
+
+func TestBridgeSubagents(t *testing.T) {
+	h := startBridgeHarness(t, []string{"sessions.list", "subagents.v1"})
+	p := h.join("browser-1")
+	negotiated := p.authorize([]string{"sessions.list", "subagents.v1", "terminal.pty"})
+	if want := []any{"sessions.list", "subagents.v1"}; !reflect.DeepEqual(negotiated["capabilities"], want) {
+		t.Fatalf("unexpected negotiated capabilities: %#v", negotiated)
+	}
+
+	const chat, child, generation = "chat-1", "child-1", "subagents-generation"
+	for _, test := range []struct {
+		id, op string
+		args   map[string]any
+		result map[string]any
+	}{
+		{"snapshot", "subagents.snapshot", nil, map[string]any{
+			"chat": chat, "generation": generation, "revision": int64(7),
+			"items": []any{map[string]any{"childId": child, "role": "reviewer", "status": "running"}},
+		}},
+		{"trace", "subagents.trace", map[string]any{"childId": child, "cursor": 4, "limit": 2}, map[string]any{
+			"chat": chat, "childId": child, "nextCursor": int64(5), "hasMore": true,
+			"entries": []any{map[string]any{"seq": int64(5), "kind": "text", "text": "Reviewed"}},
+		}},
+		{"stop-one", "subagents.stop", map[string]any{"childId": child, "rootTurnId": "turn-1"}, map[string]any{
+			"ok": true, "stoppedIds": []any{child},
+		}},
+		{"stop-all", "subagents.stop", nil, map[string]any{
+			"ok": true, "stoppedIds": []any{child, "child-2"},
+		}},
+	} {
+		args := map[string]any{"id": test.id, "op": test.op, "chat": chat}
+		want := map[string]any{"chat": chat}
+		for key, value := range test.args {
+			args[key] = value
+			if number, ok := value.(int); ok {
+				value = float64(number)
+			}
+			want[key] = value
+		}
+		p.send(args)
+		req := h.request(test.op)
+		if !reflect.DeepEqual(req.Params, want) {
+			t.Fatalf("%s forwarded %#v, want %#v", test.id, req.Params, want)
+		}
+		h.result(req, test.result)
+		if reply := p.reply(test.id); !reflect.DeepEqual(reply["value"], test.result) {
+			t.Fatalf("%s returned %#v, want %#v", test.id, reply, test.result)
+		}
+	}
+
+	for _, test := range []struct {
+		id, op string
+		args   map[string]any
+	}{
+		{"snapshot-no-chat", "subagents.snapshot", nil},
+		{"trace-no-chat", "subagents.trace", map[string]any{"childId": child}},
+		{"stop-bad-chat", "subagents.stop", map[string]any{"chat": "bad\nchat"}},
+		{"trace-no-child", "subagents.trace", map[string]any{"chat": chat}},
+		{"trace-bad-child", "subagents.trace", map[string]any{"chat": chat, "childId": 1}},
+		{"stop-empty-child", "subagents.stop", map[string]any{"chat": chat, "childId": ""}},
+		{"stop-null-child", "subagents.stop", map[string]any{"chat": chat, "childId": nil}},
+	} {
+		args := map[string]any{"id": test.id, "op": test.op}
+		for key, value := range test.args {
+			args[key] = value
+		}
+		p.send(args)
+		p.expectCode(test.id, "INVALID_ARGUMENT")
+	}
+
+	value := map[string]any{"chat": chat, "generation": generation, "revision": int64(8)}
+	h.event("current", 1, "subagents.changed", value)
+	want := map[string]any{"event": "subagents.changed", "chat": chat, "generation": generation, "revision": int64(8)}
+	if got := p.next(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected subagent event: %#v", got)
+	}
+
+	p.authorize([]string{"sessions.list"})
+	h.event("current", 2, "subagents.changed", value)
+	h.event("current", 3, "state.changed", map[string]string{"marker": "legacy"})
+	if got := p.next(); got["event"] != "state.changed" || got["marker"] != "legacy" {
+		t.Fatalf("unnegotiated subagent event reached the peer: %#v", got)
+	}
 	h.shutdown()
 }
 
@@ -853,6 +943,40 @@ func TestBridgeHistoryV2AndImageChunks(t *testing.T) {
 	h.shutdown()
 }
 
+func TestBridgeHistoryV2SubagentApproval(t *testing.T) {
+	parsePage := func(approval map[string]any) historySnapshot {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"digestVersion": 2, "project": "workspace",
+			"messages": []any{}, "approvals": []any{approval}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page, err := bridgeHistoryPage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return page
+	}
+	approval := map[string]any{"id": "approval-1", "command": "Review", "directory": "workspace"}
+	plain := parsePage(approval)
+	approval["subagent"] = map[string]any{"childId": "child-1", "role": "reviewer", "title": "Review changes", "model": "desktop-model"}
+	attributed := parsePage(approval)
+	if attributed.DigestVersion != 2 || attributed.digest() != plain.digest() {
+		t.Fatalf("subagent attribution changed the v2 digest: %s, want %s", attributed.digest(), plain.digest())
+	}
+	wire, err := pack(attributed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := unpack(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(decoded["approvals"], []any{approval}) {
+		t.Fatalf("subagent approval changed on the wire: %#v", decoded["approvals"])
+	}
+}
+
 func bridgeTestRoot(t *testing.T) string {
 	t.Helper()
 	root, err := canonical(t.TempDir())
@@ -870,6 +994,127 @@ func (h *bridgeHarness) grant(q string, path, generation string) {
 		h.t.Fatalf("unexpected workspace authorization request: %#v", params)
 	}
 	h.result(req, bridgeRoot{Path: path, ID: "root", Revision: json.RawMessage("7"), Generation: generation})
+}
+
+func TestBridgeTerminalPTY(t *testing.T) {
+	t.Setenv("ZDOTDIR", t.TempDir())
+	capabilities := []string{"workspace.roots", "terminal.pty", "subagents.v1"}
+	h := startBridgeHarness(t, capabilities)
+	p := h.join("browser-1")
+	if got := p.authorize(capabilities)["capabilities"]; !reflect.DeepEqual(got, bridgeTestValues(capabilities)) {
+		t.Fatalf("unexpected negotiated capabilities: %#v", got)
+	}
+	p.send(map[string]any{"id": "state", "op": "state"})
+	h.result(h.request("state"), map[string]any{"device": "Desktop fixture"})
+	if state := p.reply("state")["value"].(map[string]any); state["terminalList"] != true || state["terminalCommands"] != true ||
+		state["device"] != "Desktop fixture" {
+		t.Fatalf("unexpected terminal state: %#v", state)
+	}
+	const marker = "bridge-pty-fixture-output"
+	root := bridgeTestRoot(t)
+	if err := os.WriteFile(filepath.Join(root, "fixture.txt"), []byte(marker+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	terminal := randomID(27)
+	send := func(op, rootID string, extra map[string]any) bridgeRequest {
+		t.Helper()
+		args := map[string]any{"id": op, "op": op, "project": "workspace", "terminal": terminal}
+		want := map[string]any{"project": "workspace", "access": "write"}
+		if rootID != "" {
+			args["rootId"], want["rootId"] = rootID, rootID
+		}
+		for key, value := range extra {
+			args[key] = value
+		}
+		p.send(args)
+		req := h.request("workspace.resolveRoot")
+		if !reflect.DeepEqual(req.Params, want) {
+			t.Fatalf("%s requested workspace authorization with %#v, want %#v", op, req.Params, want)
+		}
+		return req
+	}
+	grant := bridgeRoot{ID: "root", Name: "Writable workspace", Path: root, Revision: json.RawMessage("7"), Generation: "current"}
+	call := func(op, rootID string, extra map[string]any) any {
+		t.Helper()
+		h.result(send(op, rootID, extra), grant)
+		reply := p.reply(op)
+		if reply["error"] != nil {
+			t.Fatalf("%s failed: %#v", op, reply)
+		}
+		return reply["value"]
+	}
+	list := func() []any {
+		t.Helper()
+		p.send(map[string]any{"id": "list", "op": "terminal.list"})
+		reply := p.reply("list")
+		value, ok := reply["value"].([]any)
+		if !ok {
+			t.Fatalf("terminal.list failed: %#v", reply)
+		}
+		return value
+	}
+	denied := send("terminal.open", "readonly", nil)
+	bridgeTestWriteFrame(t, h.main, bridgeResult{Type: "result", ID: denied.ID,
+		Error: newBridgeError("FORBIDDEN", "The workspace root is read-only")})
+	p.expectCode("terminal.open", "FORBIDDEN")
+	readOnly := false
+	readOnlyGrant := grant
+	readOnlyGrant.ID, readOnlyGrant.Writable = "readonly", &readOnly
+	h.result(send("terminal.open", "readonly", nil), readOnlyGrant)
+	p.expectCode("terminal.open", "FORBIDDEN")
+
+	call("terminal.open", "", map[string]any{"cols": 80, "rows": 24})
+	call("terminal.attach", "root", nil)
+	call("terminal.resize", "root", map[string]any{"cols": 90, "rows": 28})
+	command := "cat fixture.txt\r"
+	if runtime.GOOS == "windows" {
+		command = "[Console]::WriteLine((Get-Content -Raw fixture.txt))\r"
+	}
+	call("terminal.input", "root", map[string]any{"text": command, "turn": randomID(27)})
+	waitDevice(t, func() bool {
+		output := call("terminal.read", "", nil).(map[string]any)
+		data, err := base64.StdEncoding.DecodeString(output["data"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Contains(data, []byte(marker))
+	})
+	otherRoot := grant
+	otherRoot.ID, otherRoot.Path = "other-root", bridgeTestRoot(t)
+	h.result(send("terminal.read", otherRoot.ID, nil), otherRoot)
+	p.expectCode("terminal.read", "FORBIDDEN")
+	if got := list(); len(got) != 1 {
+		t.Fatalf("unexpected terminal list: %#v", got)
+	} else if listed := got[0].(map[string]any); listed["id"] != terminal || listed["project"] != "workspace" ||
+		listed["projectName"] != grant.Name || listed["running"] != true {
+		t.Fatalf("unexpected terminal summary: %#v", listed)
+	}
+	call("terminal.close", "root", nil)
+	if value := call("terminal.read", "root", nil).(map[string]any); value["exited"] != true {
+		t.Fatalf("scoped close left the PTY running: %#v", value)
+	}
+	p.send(map[string]any{"id": "close-by-id", "op": "terminal.close", "terminal": terminal})
+	if reply := p.reply("close-by-id"); reply["error"] != nil {
+		t.Fatalf("terminal close by ID failed: %#v", reply)
+	}
+	if got := list(); len(got) != 0 {
+		t.Fatalf("close by ID left a terminal behind: %#v", got)
+	}
+	h.shutdown()
+}
+
+func TestBridgeDetachTerminals(t *testing.T) {
+	a := &agent{ctx: t.Context()}
+	p := &peer{a: a}
+	terminal, _, _ := terminalForTest(t, project{ID: "workspace"})
+	terminal.peers = map[*peer]struct{}{p: {}}
+	a.terminals = map[string]*workTerminal{terminal.id: terminal}
+	t.Cleanup(a.closeTerminals)
+	backend := newBridgeBackend(a, nil, nil)
+	backend.Detach(EnginePeer{transport: p})
+	if got := a.listTerminals(); len(got) != 1 || got[0].AttachedPeers != 0 {
+		t.Fatalf("bridge detach left a terminal subscription: %+v", got)
+	}
 }
 
 func TestBridgeOneShotWorkspaceFilesAndGit(t *testing.T) {
