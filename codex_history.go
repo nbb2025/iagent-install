@@ -4,9 +4,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -17,14 +19,18 @@ type codexThread struct {
 	CreatedAt, UpdatedAt                                      int64
 	Status                                                    struct{ Type string }
 	Turns                                                     []codexTurn
+	workspace                                                 codexWorkspace
 }
 
 type codexTurn struct {
-	ID, Status string
-	DurationMs *int64
-	Items      []codexItem
-	Error      *struct{ Message string }
+	ID, Status, Model string
+	Metadata          struct{ Model string }
+	DurationMs        *int64
+	Items             []codexItem
+	Error             *struct{ Message string }
 }
+
+func (t codexTurn) model() string { return firstNonEmpty(t.Model, t.Metadata.Model) }
 
 type codexInput struct {
 	Type         string      `json:"type"`
@@ -64,6 +70,9 @@ func (item codexItem) message(turn codexTurn, live bool) historyMessage {
 		m.Text = strings.Join(parts, "\n")
 	case "agentMessage", "plan", "enteredReviewMode", "exitedReviewMode":
 		m.Role, m.Text = "assistant", firstNonEmpty(item.Text, item.Review)
+		if model := turn.model(); model != "" {
+			m.Source = &historyReplySource{Model: model}
+		}
 		if live {
 			m.Status = "streaming"
 		}
@@ -107,8 +116,13 @@ type codexLiveItem struct {
 
 type codexHistoryState struct {
 	live       []codexLiveItem
-	prior      []string
+	prior      []codexPersistedTurn
 	generation uint64
+}
+
+type codexPersistedTurn struct {
+	id    string
+	items [][sha256.Size]byte
 }
 
 func (h *codexHistoryState) record(turn string, item codexItem, completed bool) bool {
@@ -116,11 +130,7 @@ func (h *codexHistoryState) record(turn string, item codexItem, completed bool) 
 		return false
 	}
 	for i, existing := range h.live {
-		if existing.item.ID == item.ID {
-			if existing.turn != turn {
-				h.invalidate()
-				return false
-			}
+		if existing.turn == turn && existing.item.ID == item.ID {
 			if !existing.completed {
 				if !completed && len(existing.item.Text) > len(item.Text) {
 					item.Text = existing.item.Text
@@ -145,9 +155,7 @@ func (h *codexHistoryState) delta(turn, item, text string) bool {
 			return false
 		}
 	}
-	h.invalidate()
-	h.record(turn, codexItem{ID: item, Type: "agentMessage", Text: text}, false)
-	return false
+	return h.record(turn, codexItem{ID: item, Type: "agentMessage", Text: text}, false)
 }
 
 func (h *codexHistoryState) invalidate() {
@@ -156,60 +164,113 @@ func (h *codexHistoryState) invalidate() {
 	h.live = nil
 }
 
-func (h *codexHistoryState) page(turns []codexTurn, before int64) ([]historyMessage, int64, bool) {
+func (h *codexHistoryState) observePersisted(turns []codexTurn) {
+	prior := h.prior
+	next := make([]codexPersistedTurn, len(turns))
+	rewritten := make(map[string]bool)
+	for _, removed := range prior[min(len(turns), len(prior)):] {
+		rewritten[removed.id] = true
+	}
+	for i, turn := range turns {
+		current := &next[i]
+		current.id = turn.ID
+		var previous codexPersistedTurn
+		if i < len(prior) {
+			previous = prior[i]
+			if previous.id != turn.ID {
+				rewritten[previous.id] = true
+			}
+		}
+		// Items can materialize in a different order from live notifications.
+		// Check durable items only after their turn is earlier than the latest one.
+		if i+1 == len(turns) || turn.Status == "inProgress" {
+			continue
+		}
+		matched := 0
+		current.items = make([][sha256.Size]byte, 0, len(turn.Items))
+		for _, item := range turn.Items {
+			row := item.message(turn, false)
+			row.Source = nil // Model attribution updates in place.
+			sum := sha256.Sum256(codexJSON(row))
+			current.items = append(current.items, sum)
+			if matched < len(previous.items) && previous.items[matched] == sum {
+				matched++
+			}
+		}
+		if matched != len(previous.items) {
+			rewritten[turn.ID] = true
+		}
+	}
+	if len(rewritten) != 0 {
+		h.generation++
+		h.live = slices.DeleteFunc(h.live, func(item codexLiveItem) bool { return rewritten[item.turn] })
+	}
+	h.prior = next
+}
+
+func (h *codexHistoryState) page(turns []codexTurn, before int64, models map[string]string) ([]historyMessage, int64, bool) {
+	h.observePersisted(turns)
 	messages := make([]historyMessage, 0)
-	ids := make([]string, 0)
-	seen := make(map[string]bool)
-	persisted := make(map[string]bool)
-	live := make(map[string]codexLiveItem, len(h.live))
+	type itemKey struct{ turn, id string }
+	seen := make(map[itemKey]bool)
+	persisted := make(map[itemKey]bool)
+	live := make(map[string][]codexLiveItem)
 	for _, item := range h.live {
-		live[item.item.ID] = item
+		live[item.turn] = append(live[item.turn], item)
 	}
 	add := func(item codexItem, turn codexTurn, streaming bool) {
 		if item.ID == "" {
-			h.generation++
 			return
 		}
-		key := turn.ID + "\x00" + item.ID
+		key := itemKey{turn.ID, item.ID}
 		if seen[key] {
-			h.generation++
 			return
 		}
 		seen[key] = true
 		row := item.message(turn, streaming)
 		row.Seq = int64(len(messages) + 1)
 		messages = append(messages, row)
-		ids = append(ids, key)
 	}
-	for _, turn := range turns {
+	for i, turn := range turns {
+		turn.Model = firstNonEmpty(models[turn.ID], turn.model())
+		currentItems := live[turn.ID]
+		positions := make(map[string]int, len(currentItems))
+		for pos, current := range currentItems {
+			positions[current.item.ID] = pos
+		}
+		stored := make(map[string]bool, len(turn.Items))
 		for _, item := range turn.Items {
-			current, ok := live[item.ID]
-			if ok && current.turn == turn.ID && (current.completed || strings.HasPrefix(current.item.Text, item.Text)) {
-				if turn.Status != "inProgress" && current.completed && current.item.message(turn, false).equal(item.message(turn, false)) {
-					persisted[item.ID] = true
+			stored[item.ID] = true
+		}
+		nextLive := 0
+		addLive := func(upTo int) {
+			for ; nextLive < upTo; nextLive++ {
+				current := currentItems[nextLive]
+				if !stored[current.item.ID] {
+					add(current.item, turn, turn.Status == "inProgress" && !current.completed)
 				}
-				add(current.item, turn, turn.Status == "inProgress" && !current.completed)
-			} else {
-				add(item, turn, turn.Status == "inProgress" && item.Type == "agentMessage")
 			}
 		}
-		for _, current := range h.live {
-			if current.turn == turn.ID && !seen[turn.ID+"\x00"+current.item.ID] {
-				add(current.item, turn, turn.Status == "inProgress" && !current.completed)
+		for _, item := range turn.Items {
+			if pos, ok := positions[item.ID]; ok {
+				addLive(pos)
+				current := currentItems[pos]
+				terminal := turn.Status != "inProgress"
+				if terminal && (i+1 < len(turns) || current.item.message(turn, false).equal(item.message(turn, false))) {
+					persisted[itemKey{turn.ID, item.ID}] = true
+				} else if current.completed || strings.HasPrefix(current.item.Text, item.Text) {
+					add(current.item, turn, !terminal && !current.completed)
+					continue
+				}
 			}
+			add(item, turn, turn.Status == "inProgress" && item.Type == "agentMessage")
 		}
+		addLive(len(currentItems))
 	}
 	for _, current := range h.live {
-		if !seen[current.turn+"\x00"+current.item.ID] {
-			add(current.item, codexTurn{ID: current.turn}, !current.completed)
-		}
+		add(current.item, codexTurn{ID: current.turn, Model: models[current.turn]}, !current.completed)
 	}
-	h.live = slices.DeleteFunc(h.live, func(item codexLiveItem) bool { return persisted[item.item.ID] })
-	prior := h.prior
-	if !slices.Equal(prior, ids[:min(len(ids), len(prior))]) {
-		h.generation++
-	}
-	h.prior = ids
+	h.live = slices.DeleteFunc(h.live, func(item codexLiveItem) bool { return persisted[itemKey{item.turn, item.item.ID}] })
 	end := len(messages)
 	if before > 0 {
 		end = int(min(int64(end), before-1))
@@ -280,7 +341,7 @@ func (b *codexBackend) History(ctx context.Context, peer EnginePeer, chat string
 }
 
 func (b *codexBackend) historyPage(ctx context.Context, chat string, before int64) (historySnapshot, error) {
-	child, err := b.supervisor.child()
+	child, err := b.childForThread(ctx, chat)
 	if err != nil {
 		return historySnapshot{}, err
 	}
@@ -288,15 +349,42 @@ func (b *codexBackend) historyPage(ctx context.Context, chat string, before int6
 	if err != nil {
 		return historySnapshot{}, err
 	}
+	b.mu.Lock()
+	s := b.thread(chat)
+	b.mu.Unlock()
+	s.historyRead.Lock()
+	defer s.historyRead.Unlock()
 	turns, err := codexReadTurns(ctx, child.rpc, thread)
 	if err != nil {
 		return historySnapshot{}, codexNativeProblem(err)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s := b.thread(chat)
-	messages, cursor, more := s.history.page(turns, before)
-	approvals := b.approvalsLocked(s)
-	return historySnapshot{DigestVersion: 2, Messages: messages, Approvals: approvals, Project: b.workspace.project.ID,
+	fallback := firstNonEmpty(thread.Model, s.model)
+	for _, turn := range turns {
+		if s.turnModels[turn.ID] == "" {
+			s.rememberTurnModel(turn, "", fallback)
+		}
+	}
+	for _, item := range s.history.live {
+		s.rememberTurnModel(codexTurn{ID: item.turn}, "", fallback)
+	}
+	messages, cursor, more := s.history.page(turns, before, s.turnModels)
+	if record, ok := b.iagentThreads[chat]; ok {
+		for i := range messages {
+			row := &messages[i]
+			if row.Role != "assistant" {
+				continue
+			}
+			source, ok := record.Turns[row.TurnID]
+			if !ok {
+				source = record.codexIagentModel
+			}
+			row.Source = &historyReplySource{Model: source.Model, GroupID: strconv.FormatInt(source.Group, 10), GroupName: source.GroupName, Provider: source.Provider}
+		}
+	}
+	project := thread.workspace.project.ID
+	approvals := b.approvalsLocked(s, project)
+	return historySnapshot{DigestVersion: 2, Messages: messages, Approvals: approvals, Project: project,
 		Busy: thread.Status.Type == "active", Before: cursor, More: more, generation: s.history.generation}, nil
 }

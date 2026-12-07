@@ -459,8 +459,20 @@ type EnginePeer struct {
 	Capabilities []string
 
 	// Standalone uses the existing route and local device services during migration.
+	// Other engines can read the authenticated account through accountToken.
 	transport *peer
 	route     string
+}
+
+func (p EnginePeer) accountToken() (int64, string, bool) {
+	if p.transport == nil || p.OwnerID <= 0 {
+		return p.OwnerID, "", false
+	}
+	account := p.transport.modelAccount()
+	if account.user != p.OwnerID || account.token == "" {
+		return p.OwnerID, "", false
+	}
+	return p.OwnerID, account.token, true
 }
 
 func (p EnginePeer) require(capability string) error {

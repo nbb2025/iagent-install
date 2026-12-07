@@ -234,6 +234,7 @@ type codexSupervisor struct {
 	done     chan struct{}
 	binary   string
 	home     string
+	isolated bool
 	dir      string
 	gate     chan struct{}
 	localSeq atomic.Uint64
@@ -246,13 +247,17 @@ type codexSupervisor struct {
 }
 
 func startCodexSupervisor(ctx context.Context, binary, home string, auth bool) (*codexSupervisor, error) {
+	return launchCodexSupervisor(ctx, binary, home, auth, false, make(chan struct{}, 1))
+}
+
+func launchCodexSupervisor(ctx context.Context, binary, home string, auth, isolated bool, gate chan struct{}) (*codexSupervisor, error) {
 	dir, err := codexRuntimeDir()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	s := &codexSupervisor{ctx: ctx, cancel: cancel, done: make(chan struct{}), binary: binary, home: home,
-		dir: dir, gate: make(chan struct{}, 1), ready: make(chan struct{}, 1), writers: make(map[string]uint64)}
+	s := &codexSupervisor{ctx: ctx, cancel: cancel, done: make(chan struct{}), binary: binary, home: home, isolated: isolated,
+		dir: dir, gate: gate, ready: make(chan struct{}, 1), writers: make(map[string]uint64)}
 	child, err := s.launch(1, auth)
 	if err != nil {
 		cancel()
@@ -298,6 +303,12 @@ func (s *codexSupervisor) launch(generation uint64, auth bool) (*codexChild, err
 	path := filepath.Join(s.dir, "native-"+strconv.FormatUint(generation, 10)+".sock")
 	cmd := exec.CommandContext(ctx, s.binary, "app-server", "-c", "thread_unload_delay_secs=0", "--listen", "unix://"+path)
 	cmd.Env, cmd.Dir = codexProcessEnv(s.home), s.dir
+	if s.isolated {
+		// Pin the database home and send loopback requests directly.
+		cmd.Env = deleteCodexEnv(cmd.Env, "CODEX_SQLITE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+			"OPENAI_API_KEY", "CODEX_API_KEY", "RUST_LOG")
+		cmd.Env = append(cmd.Env, "CODEX_SQLITE_HOME="+s.home, "NO_PROXY=127.0.0.1,localhost")
+	}
 	configureCommand(cmd)
 	if runtime.GOOS != "windows" {
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
@@ -434,13 +445,17 @@ func (s *codexSupervisor) takeEvents() []codexNativeEvent {
 }
 
 func (s *codexSupervisor) mutation(ctx context.Context) (func(), error) {
+	return codexMutation(ctx, s.gate)
+}
+
+func codexMutation(ctx context.Context, gate chan struct{}) (func(), error) {
 	select {
-	case s.gate <- struct{}{}:
+	case gate <- struct{}{}:
 		if err := ctx.Err(); err != nil {
-			<-s.gate
+			<-gate
 			return nil, err
 		}
-		return func() { <-s.gate }, nil
+		return func() { <-gate }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -485,6 +500,7 @@ type codexGateway struct {
 	mu         sync.Mutex
 	desktop    *codexDesktopLaunch
 	status     func() codexCLIStatus
+	stop       context.CancelFunc
 }
 
 type codexPeerPIDKey struct{}
@@ -550,7 +566,14 @@ func (g *codexGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "same-user socket clients only", http.StatusForbidden)
 		return
 	}
+	socket, _ := r.Context().Value(codexGatewaySocketKey{}).(string)
 	switch {
+	case r.URL.Path == "/_iagent/stop" && r.Method == http.MethodPost && g.stop != nil && filepath.Base(socket) == "remote.sock":
+		jsonReply(w, http.StatusAccepted, codexCLIStatus{Type: "status", State: "stopping", DeviceKind: codexKind})
+		_ = http.NewResponseController(w).Flush()
+		g.stop()
+	case g.ctx.Err() != nil:
+		http.Error(w, "Codex device is stopping", http.StatusServiceUnavailable)
 	case r.URL.Path == "/_iagent/status" && r.Method == http.MethodGet:
 		jsonReply(w, http.StatusOK, g.status())
 	case r.URL.Path == "/_iagent/desktop" && r.Method == http.MethodPost:
@@ -581,6 +604,7 @@ func codexLocalMutation(method string) bool {
 type codexProxyRequest struct {
 	method string
 	chat   string
+	model  string
 	unlock func()
 	timer  *time.Timer
 }
@@ -631,7 +655,7 @@ func (g *codexGateway) proxy(w http.ResponseWriter, r *http.Request, pid int) {
 				delete(pending, string(f.ID))
 				mu.Unlock()
 				if f.Error == nil {
-					g.recordLocalReply(child.rpc, local, request, f.Result)
+					g.recordLocalReply(child, local, request, f.Result)
 					if request.method == "initialize" {
 						g.observeDesktop(pid, socket)
 					}
@@ -683,9 +707,13 @@ func (g *codexGateway) proxy(w http.ResponseWriter, r *http.Request, pid int) {
 				if err != nil {
 					return
 				}
-				var params struct{ ThreadID string }
+				var params struct {
+					ThreadID, Model   string
+					CollaborationMode struct{ Settings struct{ Model string } }
+				}
 				_ = json.Unmarshal(f.Params, &params)
 				request.chat = params.ThreadID
+				request.model = firstNonEmpty(params.Model, params.CollaborationMode.Settings.Model)
 				if f.Method != "thread/fork" && f.Method != "thread/unsubscribe" && g.supervisor.foreignWriter(request.chat, local) {
 					request.unlock()
 					problem := codexFrame{Version: "2.0", ID: f.ID, Error: &codexNativeError{Code: -32600,
@@ -721,17 +749,38 @@ func (g *codexGateway) proxy(w http.ResponseWriter, r *http.Request, pid int) {
 	}
 }
 
-func (g *codexGateway) recordLocalReply(c *codexRPC, local uint64, request codexProxyRequest, result json.RawMessage) {
+func (g *codexGateway) recordLocalReply(child *codexChild, local uint64, request codexProxyRequest, result json.RawMessage) {
 	chat := request.chat
+	c := child.rpc
+	publish := func(method string, params any) {
+		g.supervisor.publish(codexNativeEvent{generation: child.generation, local: local,
+			frame: codexFrame{Method: method, Params: codexJSON(params)}})
+	}
 	switch request.method {
 	case "thread/start", "thread/fork", "thread/resume":
-		var created struct{ Thread struct{ ID string } }
+		var created struct {
+			Thread struct{ ID, Cwd, Model string }
+			Model  string
+		}
 		if json.Unmarshal(result, &created) == nil && codexID(created.Thread.ID) {
 			g.supervisor.setWriter(c, created.Thread.ID, local, true)
+			created.Thread.Model = firstNonEmpty(created.Model, created.Thread.Model)
+			if created.Thread.Model != "" {
+				publish("$thread/model", created)
+			}
 		}
 	case "turn/start", "turn/steer", "thread/queue/add", "thread/queue/start", "thread/shellCommand", "review/start":
 		if codexID(chat) {
 			g.supervisor.setWriter(c, chat, local, true)
+		}
+		if request.method == "turn/start" {
+			var started struct {
+				Turn  codexTurn
+				Model string
+			}
+			if json.Unmarshal(result, &started) == nil && codexID(started.Turn.ID) {
+				publish("$turn/model", map[string]any{"threadId": chat, "turn": started.Turn, "model": firstNonEmpty(started.Model, request.model)})
+			}
 		}
 	case "thread/unsubscribe", "thread/delete", "thread/archive":
 		g.supervisor.setWriter(c, chat, local, false)

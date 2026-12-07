@@ -91,8 +91,12 @@ func openCodexLedger(dir, binding string) (*codexActionLedger, error) {
 		case codexQueued:
 			a.Status = codexFailed
 			a.Problem = codexProblem("ENGINE_UNAVAILABLE", "The device restarted before dispatch")
-		case codexDispatching, codexAccepted:
+		case codexDispatching:
 			a.Status = codexUnknown
+		case codexAccepted:
+			if !codexInputReceipt(a) {
+				a.Status = codexUnknown
+			}
 		case codexResolved, codexFailed, codexUnknown:
 		default:
 			return nil, errors.New("invalid Codex action status")

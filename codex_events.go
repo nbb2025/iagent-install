@@ -28,6 +28,7 @@ type codexApproval struct {
 	item, id     string
 	kind, method string
 	command, cwd string
+	project      string
 	reason       string
 	questions    []codexQuestion
 	choices      []string
@@ -89,10 +90,12 @@ func sortedCodexApprovals(s *codexThreadState) []*codexApproval {
 	return out
 }
 
-func (b *codexBackend) approvalsLocked(s *codexThreadState) []proposal {
+func (b *codexBackend) approvalsLocked(s *codexThreadState, project string) []proposal {
 	approvals := make([]proposal, 0, len(s.approvals))
 	for _, a := range sortedCodexApprovals(s) {
-		approvals = append(approvals, a.proposal(b.workspace.project.ID))
+		if a.project == project {
+			approvals = append(approvals, a.proposal(project))
+		}
 	}
 	return approvals
 }
@@ -139,82 +142,112 @@ func (b *codexBackend) publishThread(chat string, activity, reset bool) {
 }
 
 func (b *codexBackend) runEvents() {
-	defer close(b.done)
+	defer func() {
+		if isolated := b.iagentSupervisor(); isolated != nil {
+			isolated.close()
+		}
+		b.proxy.close()
+		close(b.done)
+	}()
 	timer := time.NewTicker(time.Second)
 	defer timer.Stop()
+	var started <-chan struct{} = b.iagentStarted
+	var isolated *codexSupervisor
+	var isolatedReady <-chan struct{}
 	for {
 		select {
 		case <-b.ctx.Done():
 			return
+		case <-started:
+			isolated = b.iagentSupervisor()
+			isolatedReady = isolated.ready
+			started = nil
 		case <-b.supervisor.ready:
-			for _, event := range b.supervisor.takeEvents() {
-				ctx, cancel := context.WithTimeout(b.ctx, codexRequestTimeout)
-				unlock, err := b.supervisor.mutation(ctx)
-				if err == nil {
-					b.nativeEvent(ctx, event)
-					unlock()
-				}
-				cancel()
-			}
+			b.drainCodexEvents(b.supervisor)
+		case <-isolatedReady:
+			b.drainCodexEvents(isolated)
 		case <-timer.C:
 			ctx, cancel := context.WithTimeout(b.ctx, codexRequestTimeout)
-			b.checkWriters(ctx)
+			b.checkWriters(ctx, b.supervisor)
+			if isolated != nil {
+				b.checkWriters(ctx, isolated)
+			}
 			cancel()
 		}
 	}
 }
 
-func (b *codexBackend) resetNativeState() {
+func (b *codexBackend) drainCodexEvents(supervisor *codexSupervisor) {
+	for _, event := range supervisor.takeEvents() {
+		ctx, cancel := context.WithTimeout(b.ctx, codexRequestTimeout)
+		unlock, err := supervisor.mutation(ctx)
+		if err == nil {
+			b.nativeEvent(ctx, supervisor, event)
+			unlock()
+		}
+		cancel()
+	}
+}
+
+func (b *codexBackend) resetNativeState(owner codexThreadOwner) {
 	b.mu.Lock()
-	chats := make([]string, 0, len(b.threads))
+	chats := make(map[string]bool)
 	for chat, thread := range b.threads {
-		thread.writer, thread.local, thread.active, thread.phase = nil, 0, "", "idle"
+		if b.threadOwner[chat] != owner {
+			continue
+		}
+		thread.writer, thread.writerRoot, thread.local, thread.active, thread.phase = nil, "", 0, "", "idle"
 		clear(thread.approvals)
-		thread.history.invalidate()
-		chats = append(chats, chat)
+		thread.history.live = nil
+		chats[chat] = true
 	}
 	b.mu.Unlock()
 	for _, action := range b.ledger.pending(func(a codexAction) bool {
-		return a.Status == codexAccepted || a.Status == codexDispatching
+		return chats[a.Chat] && (a.Status == codexDispatching || (a.Status == codexAccepted && !codexInputReceipt(a)))
 	}) {
 		b.persist(action, codexUnknown, "")
 	}
-	for _, chat := range chats {
-		b.publishThread(chat, true, true)
+	for chat := range chats {
+		b.publishThread(chat, true, false)
 	}
 	b.emit(EngineEvent{Name: "state.changed"})
 }
 
-func (b *codexBackend) checkWriters(ctx context.Context) {
-	unlock, err := b.supervisor.mutation(ctx)
+func (b *codexBackend) checkWriters(ctx context.Context, supervisor *codexSupervisor) {
+	unlock, err := supervisor.mutation(ctx)
 	if err != nil {
 		return
 	}
 	defer unlock()
-	child, err := b.supervisor.child()
+	child, err := supervisor.child()
 	if err != nil {
 		return
 	}
 	b.mu.Lock()
 	release := make([]string, 0)
+	now := time.Now()
 	for chat, s := range b.threads {
-		if s.writer == child.rpc && len(s.approvals) == 0 && s.active == "" {
+		if s.writer == child.rpc && len(s.approvals) == 0 && s.active == "" && !now.Before(s.warmUntil) {
 			release = append(release, chat)
 		}
 	}
 	b.mu.Unlock()
 	for _, chat := range release {
-		b.releaseIdle(ctx, child.rpc, chat)
+		b.releaseIdle(ctx, supervisor, child.rpc, chat)
 	}
 }
 
-func (b *codexBackend) nativeEvent(ctx context.Context, event codexNativeEvent) {
+func (b *codexBackend) nativeEvent(ctx context.Context, supervisor *codexSupervisor, event codexNativeEvent) {
+	owner := codexNativeOwner
+	if supervisor.isolated {
+		owner = codexIagentOwner
+	}
 	f := event.frame
 	switch f.Method {
 	case "$disconnected", "$gap":
-		b.resetNativeState()
+		b.resetNativeState(owner)
 		if f.Method == "$gap" {
-			if current, err := b.supervisor.child(); err == nil && current.generation == event.generation {
+			if current, err := supervisor.child(); err == nil && current.generation == event.generation {
 				current.rpc.close()
 			}
 		}
@@ -222,22 +255,27 @@ func (b *codexBackend) nativeEvent(ctx context.Context, event codexNativeEvent) 
 	case "$connected":
 		b.emit(EngineEvent{Name: "state.changed"})
 		return
-	case "thread/started":
-		if event.rpc == nil {
+	case "thread/started", "$thread/model":
+		if f.Method == "thread/started" && event.rpc == nil {
 			return // The workbench connection receives this device-wide event.
+		}
+		if child, err := supervisor.child(); err != nil || child.generation != event.generation {
+			return
 		}
 		var params struct{ Thread codexThread }
 		if json.Unmarshal(f.Params, &params) == nil && codexID(params.Thread.ID) {
-			if _, err := b.workspace.resolve(params.Thread.Cwd); err == nil {
+			if _, _, err := b.workspaces.resolveThread(params.Thread.Cwd); err == nil && b.recordThreadOwner(params.Thread.ID, owner) {
 				b.mu.Lock()
-				b.thread(params.Thread.ID)
+				b.thread(params.Thread.ID).rememberThreadModel(params.Thread.Model)
 				b.mu.Unlock()
+			}
+			if f.Method == "thread/started" {
 				b.emit(EngineEvent{Name: "state.changed"})
 			}
 		}
 		return
 	case "thread/status/changed", "thread/queue/changed", "thread/name/updated", "thread/archived", "thread/deleted", "thread/reverted",
-		"turn/started", "turn/completed", "item/started", "item/completed", "item/agentMessage/delta", "serverRequest/resolved",
+		"turn/started", "turn/completed", "$turn/model", "model/rerouted", "item/started", "item/completed", "item/agentMessage/delta", "serverRequest/resolved",
 		"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput":
 	default:
 		if len(f.ID) > 0 && event.rpc != nil {
@@ -245,12 +283,13 @@ func (b *codexBackend) nativeEvent(ctx context.Context, event codexNativeEvent) 
 		}
 		return
 	}
-	child, err := b.supervisor.child()
+	child, err := supervisor.child()
 	if err != nil || child.generation != event.generation {
 		return
 	}
 	var p struct {
 		ThreadID, TurnID, ItemID, Delta string
+		Model, ToModel                  string
 		RequestID                       json.RawMessage
 		Status                          struct{ Type string }
 		Turn                            codexTurn
@@ -265,13 +304,21 @@ func (b *codexBackend) nativeEvent(ctx context.Context, event codexNativeEvent) 
 	b.mu.Lock()
 	known := b.threads[chat] != nil
 	b.mu.Unlock()
-	if !known || f.Method == "turn/started" || len(f.ID) > 0 {
-		if _, err := b.readThread(ctx, child.rpc, chat); err != nil {
+	var thread codexThread
+	if !known || f.Method == "turn/started" || f.Method == "$turn/model" || len(f.ID) > 0 {
+		thread, err = b.readThread(ctx, child.rpc, chat)
+		if err != nil {
 			if len(f.ID) > 0 && event.rpc != nil {
 				b.rejectNativeRequest(ctx, event.rpc, f)
 			}
 			return
 		}
+	}
+	if !b.recordThreadOwner(chat, owner) {
+		if len(f.ID) > 0 && event.rpc != nil {
+			b.rejectNativeRequest(ctx, event.rpc, f)
+		}
+		return
 	}
 
 	switch f.Method {
@@ -290,34 +337,70 @@ func (b *codexBackend) nativeEvent(ctx context.Context, event codexNativeEvent) 
 		if event.rpc != nil {
 			b.publishThread(chat, false, false)
 		}
-	case "thread/name/updated", "thread/archived", "thread/deleted", "thread/reverted":
+	case "thread/name/updated", "thread/archived":
+		if event.rpc != nil {
+			b.emit(EngineEvent{Name: "state.changed"})
+		}
+	case "thread/deleted", "thread/reverted":
 		if event.rpc != nil {
 			b.mu.Lock()
-			b.thread(chat).history.invalidate()
+			state := b.thread(chat)
+			state.history.invalidate()
+			if f.Method == "thread/deleted" {
+				clear(state.turnModels)
+				clear(state.rerouted)
+			}
 			b.mu.Unlock()
 			b.publishThread(chat, true, true)
 			b.emit(EngineEvent{Name: "state.changed"})
 		}
 	case "serverRequest/resolved":
-		b.resolveApproval(ctx, child.rpc, chat, p.RequestID)
+		b.resolveApproval(ctx, supervisor, child.rpc, chat, p.RequestID)
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput":
-		b.recordApproval(ctx, event, chat)
+		b.recordApproval(ctx, event, chat, thread.workspace)
 	case "turn/started":
 		if !codexID(p.Turn.ID) {
 			return
 		}
 		b.mu.Lock()
 		state := b.thread(chat)
-		if !codexAcceptStream(state, event, true) || state.active == p.Turn.ID {
+		if !codexAcceptStream(state, event, true) {
 			b.mu.Unlock()
+			return
+		}
+		state.rememberThreadModel(thread.Model)
+		changedModel := state.rememberTurnModel(p.Turn, p.Model, state.model)
+		if state.active == p.Turn.ID {
+			b.mu.Unlock()
+			if changedModel {
+				b.publishThread(chat, false, false)
+			}
 			return
 		}
 		state.active, state.phase = p.Turn.ID, "running"
 		b.mu.Unlock()
+		if supervisor.isolated {
+			b.rememberIagentTurn(chat, p.Turn.ID)
+		}
 		b.publishThread(chat, true, false)
 		b.emit(EngineEvent{Name: "state.changed"})
+	case "$turn/model", "model/rerouted":
+		b.mu.Lock()
+		state := b.thread(chat)
+		changed := false
+		if f.Method == "$turn/model" && codexAcceptStream(state, event, true) {
+			state.rememberThreadModel(firstNonEmpty(p.Model, thread.Model))
+			changed = state.rememberTurnModel(p.Turn, p.Model, state.model)
+		} else if f.Method == "model/rerouted" && codexAcceptStream(state, event, false) && codexID(p.TurnID) && p.ToModel != "" {
+			changed = state.turnModels[p.TurnID] != p.ToModel
+			state.turnModels[p.TurnID], state.rerouted[p.TurnID] = p.ToModel, true
+		}
+		b.mu.Unlock()
+		if changed {
+			b.publishThread(chat, false, false)
+		}
 	case "turn/completed":
-		b.completeTurn(ctx, child.rpc, event, chat, p.Turn)
+		b.completeTurn(ctx, supervisor, child.rpc, event, chat, p.Turn)
 	case "item/started", "item/completed", "item/agentMessage/delta":
 		b.mu.Lock()
 		state := b.thread(chat)
@@ -332,7 +415,9 @@ func (b *codexBackend) nativeEvent(ctx context.Context, event codexNativeEvent) 
 			ok = state.history.record(p.TurnID, p.Item, f.Method == "item/completed")
 		}
 		b.mu.Unlock()
-		b.publishThread(chat, false, !ok)
+		if ok {
+			b.publishThread(chat, false, false)
+		}
 	}
 }
 
@@ -349,7 +434,7 @@ func codexAcceptStream(state *codexThreadState, event codexNativeEvent, start bo
 	return state.local == event.local
 }
 
-func (b *codexBackend) completeTurn(ctx context.Context, c *codexRPC, e codexNativeEvent, chat string, turn codexTurn) {
+func (b *codexBackend) completeTurn(ctx context.Context, supervisor *codexSupervisor, c *codexRPC, e codexNativeEvent, chat string, turn codexTurn) {
 	if !codexID(turn.ID) {
 		return
 	}
@@ -363,10 +448,17 @@ func (b *codexBackend) completeTurn(ctx context.Context, c *codexRPC, e codexNat
 	if turn.Status == "failed" {
 		s.phase = "failed"
 	}
+	if supervisor.isolated {
+		s.warmUntil = time.Now().Add(time.Minute)
+	}
+	s.rememberTurnModel(turn, "", s.model)
 	for _, item := range turn.Items {
 		s.history.record(turn.ID, item, true)
 	}
 	b.mu.Unlock()
+	if supervisor.isolated {
+		b.rememberIagentTurn(chat, turn.ID)
+	}
 
 	for _, a := range b.ledger.pending(func(a codexAction) bool { return a.Chat == chat }) {
 		if a.Op == "chat.stop" && a.TurnID == turn.ID && (a.Status == codexAccepted || a.Status == codexUnknown) {
@@ -386,10 +478,12 @@ func (b *codexBackend) completeTurn(ctx context.Context, c *codexRPC, e codexNat
 	case "completed":
 		b.push.publish("turn_completed", chat, turn.ID, "")
 	}
-	b.releaseIdle(ctx, c, chat)
+	if !supervisor.isolated {
+		b.releaseIdle(ctx, supervisor, c, chat)
+	}
 }
 
-func (b *codexBackend) recordApproval(ctx context.Context, e codexNativeEvent, chat string) {
+func (b *codexBackend) recordApproval(ctx context.Context, e codexNativeEvent, chat string, workspace codexWorkspace) {
 	f := e.frame
 	if len(f.ID) == 0 || string(f.ID) == "null" {
 		return
@@ -409,7 +503,7 @@ func (b *codexBackend) recordApproval(ctx context.Context, e codexNativeEvent, c
 	}
 	id := "codex-" + digest([]byte(chat + "\x00" + p.TurnID + "\x00" + string(f.ID)))[:32]
 	a := &codexApproval{requestID: f.ID, chat: chat, turn: p.TurnID, item: p.ItemID, id: id, method: f.Method,
-		kind: "approval", command: p.Command, cwd: p.Cwd, reason: p.Reason, questions: p.Questions, when: p.StartedAtMs}
+		kind: "approval", command: p.Command, cwd: p.Cwd, reason: p.Reason, questions: p.Questions, when: p.StartedAtMs, project: workspace.project.ID}
 	if a.when == 0 {
 		a.when = time.Now().UnixMilli()
 	}
@@ -435,14 +529,14 @@ func (b *codexBackend) recordApproval(ctx context.Context, e codexNativeEvent, c
 	}
 	outside := false
 	if p.Cwd != "" {
-		_, err := b.workspace.resolve(p.Cwd)
+		_, err := workspace.resolve(p.Cwd)
 		outside = err != nil
 	}
 	expanded := p.GrantRoot != "" || codexNonEmpty(p.NetworkApprovalContext) || codexNonEmpty(p.AdditionalPermissions)
 	b.mu.Lock()
 	state := b.thread(chat)
 	owned := e.rpc != nil && state.writer == e.rpc
-	a.actionable = owned && !outside && !expanded
+	a.actionable = owned && state.writerRoot == workspace.project.ID && !outside && !expanded
 	prior := state.approvals[id]
 	if prior != nil {
 		if prior.actionable || !a.actionable {
@@ -498,7 +592,7 @@ func (a *codexApproval) matchesRequest(id json.RawMessage) bool {
 	})
 }
 
-func (b *codexBackend) resolveApproval(ctx context.Context, c *codexRPC, chat string, nativeID json.RawMessage) {
+func (b *codexBackend) resolveApproval(ctx context.Context, supervisor *codexSupervisor, c *codexRPC, chat string, nativeID json.RawMessage) {
 	var resolved *codexApproval
 	b.mu.Lock()
 	for id, p := range b.thread(chat).approvals {
@@ -516,7 +610,9 @@ func (b *codexBackend) resolveApproval(ctx context.Context, c *codexRPC, chat st
 		b.persist(b.ledger.get(resolved.sent), codexResolved, resolved.turn)
 	}
 	b.publishThread(chat, true, false)
-	b.releaseIdle(ctx, c, chat)
+	if !supervisor.isolated {
+		b.releaseIdle(ctx, supervisor, c, chat)
+	}
 }
 
 func codexQuestionAnswer(a *codexApproval, q rpc) (any, error) {
@@ -554,14 +650,14 @@ func codexQuestionAnswer(a *codexApproval, q rpc) (any, error) {
 	return map[string]any{"answers": answers}, nil
 }
 
-func (b *codexBackend) answerApproval(ctx context.Context, c *codexRPC, p EnginePeer, q rpc, action codexAction) (codexAction, error) {
+func (b *codexBackend) answerApproval(ctx context.Context, c *codexRPC, p EnginePeer, q rpc, action codexAction, workspace codexWorkspace) (codexAction, error) {
 	if !codexID(q.Decision) {
 		return b.failAction(action, codexProblem("INVALID_ARGUMENT", "Invalid approval ID"))
 	}
 	b.mu.Lock()
 	state := b.thread(q.Chat)
 	approval := state.approvals[q.Decision]
-	writer := state.writer
+	writer, writerRoot := state.writer, state.writerRoot
 	b.mu.Unlock()
 	if approval == nil || approval.turn != q.ExpectedTurnID {
 		return b.failAction(action, codexProblem("STALE", "The Codex approval or expected turn changed"))
@@ -569,7 +665,7 @@ func (b *codexBackend) answerApproval(ctx context.Context, c *codexRPC, p Engine
 	if err := b.require(p, approval.capability()); err != nil {
 		return b.failAction(action, err)
 	}
-	if writer != c || !approval.actionable {
+	if writer != c || writerRoot != workspace.project.ID || approval.project != writerRoot || !approval.actionable {
 		return b.failAction(action, codexProblem("FORBIDDEN", "This approval cannot extend the device's permission ceiling"))
 	}
 	if approval.sent != "" {

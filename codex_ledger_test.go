@@ -16,12 +16,53 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
+
+func codexTestRPC(t *testing.T, handle func(codexFrame) codexFrame) *codexRPC {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		for {
+			_, raw, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame codexFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Error(err)
+				return
+			}
+			reply := handle(frame)
+			reply.ID = frame.ID
+			if err := conn.Write(ctx, websocket.MessageText, codexJSON(reply)); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newCodexRPC(ctx, conn, func(codexFrame) {})
+	go c.read()
+	t.Cleanup(func() { c.close(); <-c.done })
+	return c
+}
 
 func TestCodexLedgerDurabilityAndIsolation(t *testing.T) {
 	root := t.TempDir()
@@ -213,6 +254,171 @@ func TestCodexLedgerDeviceLocks(t *testing.T) {
 	t.Log("Agent, PI-Desktop, and Codex held distinct device identities and locks concurrently")
 }
 
+func TestCodexWorkspaceValidation(t *testing.T) {
+	parent := codexTestDir(t)
+	user := filepath.Join(parent, "user")
+	home, data := filepath.Join(user, ".codex"), filepath.Join(user, "device")
+	worktrees := filepath.Join(home, "worktrees")
+	checkout := filepath.Join(worktrees, "1234", "repo")
+	outer := filepath.Join(user, "projects")
+	nested := filepath.Join(outer, "nested")
+	private := filepath.Join(home, "auth")
+	ssh := filepath.Join(user, ".ssh")
+	for _, path := range []string{checkout, nested, private, ssh} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	storage, err := openCodexStore(data, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.lock.Close()
+	root := filepath.VolumeName(parent) + string(filepath.Separator)
+	blocked := []string{root, user, parent, home, data, private, ssh, worktrees, filepath.Dir(checkout)}
+	if runtime.GOOS != "windows" {
+		blocked = append(blocked, "/etc", "/usr/bin", "/var", "/tmp")
+		alias := filepath.Join(filepath.Dir(checkout), "private-alias")
+		if err := os.Symlink(private, alias); err != nil {
+			t.Fatal(err)
+		}
+		blocked = append(blocked, alias)
+	}
+	for _, path := range blocked {
+		var problem *engineProblem
+		if _, err := validateCodexRoot(path, data, home, user); !errors.As(err, &problem) || problem.Code != "FORBIDDEN" {
+			t.Errorf("unsafe root %q = %v", path, err)
+		}
+	}
+	if root, err := validateCodexRoot(checkout, data, home, user); err != nil || root.project.Path != checkout {
+		t.Fatalf("Codex checkout = %+v, %v", root, err)
+	}
+	w := &codexWorkspaces{storage: storage, home: home, userHome: user, roots: map[string]codexWorkspace{}}
+	w.discover([]string{outer, nested, nested, private})
+	selected, actual, err := w.resolveThread(nested)
+	if err != nil || selected.project.Path != nested || actual != nested || len(w.snapshot()) != 2 {
+		t.Fatalf("most specific of two grants = %+v, %q, %v", selected.project, actual, err)
+	}
+	if err := os.Rename(nested, filepath.Join(outer, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	w.discover([]string{nested})
+	if _, _, err := w.resolveThread(nested); err == nil {
+		t.Fatal("replaced project directory was reauthorized by discovery or its parent grant")
+	}
+	if _, err := w.checkTarget(rpc{RootID: selected.project.ID}); err == nil {
+		t.Fatal("replaced project directory was accessible by root ID")
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Rename(nested, filepath.Join(outer, "replacement")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(checkout, nested); err != nil {
+			t.Fatal(err)
+		}
+		w.discover([]string{nested})
+		if len(w.snapshot()) != 1 {
+			t.Fatal("rediscovery turned the replaced grant into a new project")
+		}
+		w.discover([]string{checkout})
+		if _, _, err := w.resolveThread(nested); err == nil {
+			t.Fatal("the replaced grant was accessible through an authorized symlink target")
+		}
+	}
+}
+
+func TestCodexWorkspaceDiscoveryPagesAndAcceptedReceipt(t *testing.T) {
+	parent := codexTestDir(t)
+	storage, err := openCodexStore(filepath.Join(parent, "data"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.lock.Close()
+	home := filepath.Join(parent, "codex-home")
+	paths := []string{home, filepath.Join(parent, "active-one"), filepath.Join(parent, "active-two"), filepath.Join(parent, "archived-one"), filepath.Join(parent, "archived-two")}
+	for _, path := range paths {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := codexTestRPC(t, func(frame codexFrame) codexFrame {
+		switch frame.Method {
+		case "thread/list":
+			var params struct {
+				ModelProviders []string
+				Cursor         string
+				Archived       bool
+			}
+			if json.Unmarshal(frame.Params, &params) != nil || params.ModelProviders == nil || len(params.ModelProviders) != 0 {
+				t.Errorf("thread list must request all model providers: %s", frame.Params)
+			}
+			next, index := "next-page", 1
+			if params.Archived {
+				index += 2
+			}
+			if params.Cursor != "" {
+				next, index = "", index+1
+			}
+			return codexFrame{Result: codexJSON(map[string]any{"data": []codexThread{{ID: "thread-" + strconv.Itoa(index), Cwd: paths[index]}}, "nextCursor": next})}
+		case "thread/read":
+			return codexFrame{Result: codexJSON(map[string]any{"thread": map[string]any{"id": "thread-1", "cwd": paths[1], "status": map[string]string{"type": "active"}}})}
+		case "thread/turns/list":
+			return codexFrame{Error: &codexNativeError{Code: -32600, Message: "not materialized yet"}}
+		case "thread/queue/list":
+			return codexFrame{Result: codexJSON(map[string]any{"data": []any{}})}
+		default:
+			return codexFrame{Error: &codexNativeError{Code: -32601, Message: "method unavailable"}}
+		}
+	})
+	w, err := newCodexWorkspaces(storage, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := openCodexLedger(storage.dir, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &codexBackend{workspaces: w, ledger: ledger, actionChange: make(chan struct{})}
+	active, archived := b.refreshWorkspaces(c.ctx, c)
+	if active.err != nil || archived.err != nil || len(active.threads) != 2 || len(archived.threads) != 2 || len(w.snapshot()) != 4 {
+		t.Fatalf("workspace discovery with older project/list = %+v, %+v, %v", active, archived, w.snapshot())
+	}
+	for _, receipt := range []codexAction{
+		{OperationID: "direct-receipt", Op: "send", Chat: "thread-1", TurnID: "known-turn"},
+		{OperationID: "queue-receipt", Op: "session.queue", Chat: "thread-1", QueueID: "known-queue"},
+		{OperationID: "unconfirmed-steer", Op: "session.steer", Chat: "thread-1", TurnID: "expected-turn"},
+	} {
+		receipt.Fingerprint = "fixture"
+		if _, _, err := ledger.begin(receipt); err != nil {
+			t.Fatal(err)
+		}
+		unknown, err := b.unknownAction(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status := b.reconcile(c.ctx, c, unknown)
+		want := codexAccepted
+		if receipt.Op == "session.steer" {
+			want = codexUnknown
+		}
+		if status.Status != want || status.QueueID != receipt.QueueID || status.TurnID != receipt.TurnID {
+			t.Fatalf("unmaterialized action receipt = %+v, want %s", status, want)
+		}
+	}
+	reopened, err := openCodexLedger(storage.dir, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"direct-receipt", "queue-receipt"} {
+		if got := reopened.get(action); got.Status != codexAccepted {
+			t.Fatalf("acknowledged input became %s after opening the ledger again", got.Status)
+		}
+	}
+}
+
 func TestCodexLedgerPushAuthentication(t *testing.T) {
 	device, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -309,8 +515,8 @@ func TestCodexLedgerHistoryProjection(t *testing.T) {
 	if !h.record("turn-2", codexItem{ID: "live", Type: "agentMessage", Text: "with "}, false) || !h.delta("turn-2", "live", "字") {
 		t.Fatal("could not project native agent message delta")
 	}
-	latest, cursor, more := h.page(turns, 0)
-	previous, _, previousMore := h.page(turns, cursor)
+	latest, cursor, more := h.page(turns, 0, nil)
+	previous, _, previousMore := h.page(turns, cursor, nil)
 	if len(latest) != codexHistoryPageSize || !more || previousMore || len(previous) != 5 {
 		t.Fatalf("history page sizes latest=%d previous=%d more=%v cursor=%d", len(latest), len(previous), more, cursor)
 	}
@@ -327,11 +533,76 @@ func TestCodexLedgerHistoryProjection(t *testing.T) {
 	}
 	before := h.generation
 	turns[0].Items[0], turns[0].Items[1] = turns[0].Items[1], turns[0].Items[0]
-	h.page(turns, 0)
+	h.page(turns, 0, nil)
 	if h.generation <= before {
 		t.Fatal("native history reordering did not invalidate the watch")
 	}
-	if h.delta("turn-2", "never-started", "gap") {
-		t.Fatal("a delta gap did not require a history reset")
+	before = h.generation
+	if !h.delta("turn-2", "never-started", "gap") || h.generation != before {
+		t.Fatal("a delta before item/started invalidated the history watch")
+	}
+}
+
+func TestCodexHistoryIncrementalMergeAndDigest(t *testing.T) {
+	var h codexHistoryState
+	turn := codexTurn{ID: "stream", Status: "inProgress"}
+	models := map[string]string{turn.ID: "fixture-reroute"}
+	if !h.delta(turn.ID, "reply", "fixture ") {
+		t.Fatal("delta before item/started was discarded")
+	}
+	messages, _, _ := h.page(nil, 0, models)
+	initial := historySnapshot{DigestVersion: 2, Project: "codex-fixture", Busy: true, Messages: messages, generation: h.generation}
+	if len(messages) != 1 || messages[0].Text != "fixture " || messages[0].Source == nil || messages[0].Source.Model != models[turn.ID] {
+		t.Fatalf("early live assistant delta = %+v", messages)
+	}
+	h.record(turn.ID, codexItem{ID: "reply", Type: "agentMessage"}, false)
+	turn.Items = append(turn.Items, codexItem{ID: "prompt", Type: "userMessage", Content: codexJSON([]codexInput{codexTextInput("你好")})})
+	messages, _, _ = h.page([]codexTurn{turn}, 0, models)
+	between := historySnapshot{DigestVersion: 2, Project: initial.Project, Busy: true, Messages: messages, generation: h.generation}
+	if between.generation != initial.generation || len(messages) != 2 || messages[0].ID != "prompt" || messages[1].ID != "reply" || messages[1].Text != "fixture " {
+		t.Fatalf("user item materialization disturbed the live reply: %+v", between)
+	}
+	watch := newHistoryWatch("thread", "fixture", 0, initial, initial.digest())
+	update, changed := watch.update(between)
+	if !changed || update.Event != "history.update" || len(update.Messages) != 2 || update.Messages[0].Seq != 1 || update.Messages[1].Seq != 2 || len(update.Removed) != 0 {
+		t.Fatalf("incremental insertion = %+v", update)
+	}
+	turn.Status = "completed"
+	turn.Items = append(turn.Items, codexItem{ID: "reply", Type: "agentMessage", Text: "fixture 回复"})
+	h.record(turn.ID, turn.Items[1], true)
+	messages, _, _ = h.page([]codexTurn{turn}, 0, models)
+	final := historySnapshot{DigestVersion: 2, Project: initial.Project, Messages: messages, generation: h.generation}
+	watch = newHistoryWatch("thread", "fixture", 1, between, between.digest())
+	update, changed = watch.update(final)
+	// Golden digest from the browser's codingHistoryDigest for this UTF-8 page.
+	const browserDigest = "edad87547130d5a2b28c7a0eb1f169237dfac7a4f90ad7ce9dd6e9cb5aae70b8"
+	if final.generation != initial.generation || len(h.live) != 0 || !changed || update.Digest != browserDigest {
+		t.Fatalf("persisted delta or browser digest mismatch: %+v, live=%v", update, h.live)
+	}
+}
+
+func TestCodexStopRejectsUnrelatedLegacyPeer(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("Unix peer PID verification")
+	}
+	parent := codexTestDir(t)
+	dir := filepath.Join(parent, "data")
+	storage, err := openCodexStore(dir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.lock.Close()
+	path := filepath.Join(dir, "remote.sock")
+	gateway := &codexGateway{ctx: t.Context()}
+	if err := gateway.listen(path, false); err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.close()
+	if err := savePrivateFile(filepath.Join(dir, "gateway.json"), codexJSON(map[string]string{"socket": path})); err != nil {
+		t.Fatal(err)
+	}
+	var problem *engineProblem
+	if err := stopCodexDevice(t.Context(), dir); !errors.As(err, &problem) || problem.Code != "FORBIDDEN" {
+		t.Fatalf("stop targeted a same-UID listener without a Codex daemon command line: %v", err)
 	}
 }

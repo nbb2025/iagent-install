@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
@@ -153,3 +154,6 @@ func codexAtomicReplace(from, to string) error {
 }
 
 func codexTrustedOwner(os.FileInfo) bool { return true }
+
+func codexLegacyProcessArgs(int) ([]string, error)               { return nil, os.ErrInvalid }
+func codexLegacyProcessCwd(context.Context, int) (string, error) { return "", os.ErrInvalid }

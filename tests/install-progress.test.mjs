@@ -206,14 +206,16 @@ test('Unix Codex installer accepts the workbench command and a key on stdin', { 
   const agent = `#!/bin/sh
 set -eu
 case "$2" in
-  enroll) printf '%s\\n' "$@"; IFS= read -r key; printf '%s\\n' "$key" ;;
+  stop) printf '%s\\n' "$4" >"$HOME/stopped-data" ;;
+  enroll) [ "$(cat "$HOME/stopped-data")" = "$4" ]; printf '%s\\n' "$@"; IFS= read -r key; printf '%s\\n' "$key" ;;
   run) [ -z "\${IAGENT_BIND_KEY:-}" ]; printf 'started\\n'; sleep 2 ;;
-  status) grep -qx started "$4/codex-device.log" && printf '%s\\n' '{"socket":"fixture"}' ;;
+  status) grep -qx started "$4/codex-device.log" && printf '%s\\n' '{"state":"ready","socket":"fixture"}' ;;
   *) exit 1 ;;
 esac
 `
   const hash = createHash('sha256').update(agent).digest('hex')
   const downloads = []
+  let corrupt = false
   const server = createServer((req, res) => {
     if (req.url === '/site-api/coding/sha256.txt') res.end(`${hash}  ${asset}\n`)
     else if (req.url === `/install/${asset}`) {
@@ -221,7 +223,7 @@ esac
       res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html>Workbench</html>')
     } else if (req.url === `/cnb/${asset}`) {
       downloads.push(req.url)
-      res.end(agent)
+      res.end(corrupt ? 'mismatched binary' : agent)
     } else res.writeHead(404).end()
   }).listen(0, '127.0.0.1')
   t.after(async () => {
@@ -234,20 +236,27 @@ esac
   const env = { ...process.env, HOME: home, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: home, XDG_DATA_HOME: home, IAGENT_CNB_BASE: `${site}/cnb/` }
   const defaultData = process.platform === 'darwin' ? join(home, 'Library', 'Application Support', 'iAgent Codex') : join(home, 'iAgent Codex')
 
-  const generated = await run('sh', args, { ...env, IAGENT_CODING_CONTROL: '1', IAGENT_BIND_KEY: 'iac_fixture' }, { cwd: workspace })
+  const generated = await run('sh', args, { ...env, IAGENT_CODING_CONTROL: '1', IAGENT_BIND_KEY: 'iac_fixture' }, { cwd: home })
   assert.deepEqual(downloads.splice(0), [`/cnb/${asset}`])
   const customData = join(root, 'custom data')
   const piped = await run('sh', [...args, workspace, customData], {
     ...env, XDG_CACHE_HOME: join(root, 'fallback-cache'), IAGENT_CODING_CONTROL: '', IAGENT_BIND_KEY: ''
   }, { cwd: home, input: 'iac_pipe\n' })
   assert.deepEqual(downloads, [`/install/${asset}`, `/cnb/${asset}`])
-  for (const [result, data, key] of [[generated, defaultData, 'iac_fixture'], [piped, customData, 'iac_pipe']]) {
+  for (const [result, data, key, workspaceArgs] of [[generated, defaultData, 'iac_fixture', []], [piped, customData, 'iac_pipe', ['--workspace', workspace]]]) {
     assert.equal(result.error, null, result.output)
     assert.deepEqual(result.output.trim().split('\n'), [
-      'codex', 'enroll', '--data', data, '--server', site, '--workspace', workspace, '--key-stdin', key, '{"socket":"fixture"}'
+      'codex', 'enroll', '--data', data, '--server', site, ...workspaceArgs, '--key-stdin', key, '{"state":"ready","socket":"fixture"}'
     ])
     assert.equal((await stat(data)).mode & 0o777, 0o700)
   }
+  corrupt = true
+  const rejected = await run('sh', [...args, '', defaultData], {
+    ...env, XDG_CACHE_HOME: join(root, 'corrupt-cache'), IAGENT_CODING_CONTROL: '1', IAGENT_BIND_KEY: 'iac_fixture'
+  }, { cwd: home })
+  assert.ok(rejected.error, rejected.output)
+  assert.match(rejected.output, /checksum mismatch/)
+  assert.equal((await readFile(join(home, 'stopped-data'), 'utf8')).trim(), customData)
 })
 
 test('PowerShell Codex installer accepts the workbench command and piped keys', { skip: !powershell }, async t => {
@@ -258,7 +267,7 @@ test('PowerShell Codex installer accepts the workbench command and piped keys', 
   const script = join(home, 'verify.ps1')
   await writeFile(script, String.raw`
 $ErrorActionPreference = 'Stop'
-Set-Location -LiteralPath $env:IAGENT_TEST_PROJECT
+Set-Location -LiteralPath $env:USERPROFILE
 $cache = Join-Path $env:LOCALAPPDATA 'iAgent\codex-cache'
 $payload = Join-Path $env:LOCALAPPDATA 'fixture'
 Set-Content -LiteralPath $payload -Value 'fixture'
@@ -270,6 +279,7 @@ $siteUrl = "https://ai.iagent.dev/install/$asset"
 $env:IAGENT_CNB_BASE = 'https://mirror.example/release/'
 $cnbUrl = "https://mirror.example/release/$asset"
 $downloads = [System.Collections.Generic.List[string]]::new()
+$calls = [System.Collections.Generic.List[string]]::new()
 function curl.exe {
   $downloads.Add($args[1])
   switch ($args[1]) {
@@ -282,21 +292,27 @@ function curl.exe {
 }
 function Invoke-CodexFixture {
   $global:LASTEXITCODE = 0
+  $calls.Add($args[1])
   if ($args[1] -eq 'enroll') {
-    if ($args[5] -ne 'https://ai.iagent.dev' -or $args[7] -ne (Get-Location).Path -or $args[8] -ne '--key-stdin') {
+    if ($args[5] -ne 'https://ai.iagent.dev' -or $args[-1] -ne '--key-stdin') {
       throw "Unexpected enrollment arguments: $args"
     }
+    if ($expectedWorkspace) {
+      if ($args[6] -ne '--workspace' -or $args[7] -ne $expectedWorkspace) { throw "Unexpected workspace arguments: $args" }
+    } elseif ($args.Count -ne 7) { throw "Unexpected workspace arguments: $args" }
     @($input) -join ''
-  } else { '{"socket":"fixture"}' }
+  } elseif ($args[1] -eq 'status') { '{"state":"ready","socket":"fixture"}' }
 }
-function Start-Process { [PSCustomObject]@{ HasExited = $false } }
+function Start-Process { $calls.Add('run'); [PSCustomObject]@{ HasExited = $false } }
 Set-Alias -Name $binary -Value Invoke-CodexFixture
 & $env:IAGENT_TEST_INSTALLER -Site 'https://ai.iagent.dev' -ControlPlane -BindKey 'iac_fixture'
 if (($downloads -join ' ') -ne "$manifestUrl $cnbUrl") { throw "Unexpected control plane downloads: $downloads" }
 Remove-Item -LiteralPath $binary
 $downloads.Clear()
-'iac_', 'pipe' | & $env:IAGENT_TEST_INSTALLER -Server 'https://ai.iagent.dev/' -BindKey ''
+$expectedWorkspace = $env:IAGENT_TEST_PROJECT
+'iac_', 'pipe' | & $env:IAGENT_TEST_INSTALLER -Server 'https://ai.iagent.dev/' -Workspace $expectedWorkspace -BindKey ''
 if (($downloads -join ' ') -ne "$manifestUrl $siteUrl $cnbUrl") { throw "Unexpected fallback downloads: $downloads" }
+if (($calls -join ' ') -ne 'stop enroll run status stop enroll run status') { throw "Unexpected handoff order: $calls" }
 `)
   const env = {
     ...process.env, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home,
@@ -305,7 +321,7 @@ if (($downloads -join ' ') -ne "$manifestUrl $siteUrl $cnbUrl") { throw "Unexpec
   }
   const result = await run(powershell, ['-NoProfile', '-NonInteractive', '-File', script], env)
   assert.equal(result.error, null, result.output)
-  assert.deepEqual(result.output.trim().split(/\r?\n/), ['iac_fixture', '{"socket":"fixture"}', 'iac_pipe', '{"socket":"fixture"}'])
+  assert.deepEqual(result.output.trim().split(/\r?\n/), ['iac_fixture', '{"state":"ready","socket":"fixture"}', 'iac_pipe', '{"state":"ready","socket":"fixture"}'])
 })
 
 test('Unix installer uses CNB mirror without falling back to workbench on mismatch', { skip: windows }, async t => {

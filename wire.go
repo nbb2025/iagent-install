@@ -110,6 +110,8 @@ type rpc struct {
 	Text                 string                   `json:"text"`
 	Model                string                   `json:"model"`
 	Group                int64                    `json:"group"`
+	ModelMode            string                   `json:"modelMode,omitempty"`
+	ThinkingLevel        string                   `json:"thinkingLevel,omitempty"`
 	Before               int64                    `json:"before"`
 }
 type engineProblem struct {

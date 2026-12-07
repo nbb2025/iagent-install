@@ -8,7 +8,9 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -18,9 +20,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
+
+	"github.com/gofrs/flock"
 )
 
 type codexCLIStatus struct {
@@ -262,14 +267,15 @@ func installedCodex(ctx context.Context, home string) (binary, version string, e
 }
 
 func codexCLI(ctx context.Context, args []string, input io.Reader, out *codexStatusOutput) error {
+	const usage = "Usage: iagent-browser codex enroll | run | stop | desktop | status"
 	if len(args) == 0 {
-		return codexProblem("INVALID_ARGUMENT", "Usage: iagent-browser codex enroll | run | desktop | status")
+		return codexProblem("INVALID_ARGUMENT", usage)
 	}
 	mode := args[0]
 	switch mode {
-	case "enroll", "run", "desktop", "status":
+	case "enroll", "run", "stop", "desktop", "status":
 	default:
-		return codexProblem("INVALID_ARGUMENT", "Usage: iagent-browser codex enroll | run | desktop | status")
+		return codexProblem("INVALID_ARGUMENT", usage)
 	}
 	if mode == "desktop" && runtime.GOOS != "darwin" {
 		return codexProblem("UNSUPPORTED", "The official Desktop launcher requires macOS")
@@ -299,8 +305,15 @@ func codexCLI(ctx context.Context, args []string, input io.Reader, out *codexSta
 	if err != nil {
 		return err
 	}
+	if mode == "stop" {
+		if err := stopCodexDevice(ctx, dir); err != nil {
+			return err
+		}
+		out.emit(codexCLIStatus{Type: "status", State: "stopped", DeviceKind: codexKind, Data: dir})
+		return nil
+	}
 	if mode == "desktop" || mode == "status" {
-		if status, err := codexServiceRequest(ctx, dir, mode); err == nil {
+		if status, err := codexServiceRequest(ctx, dir, mode, 0); err == nil {
 			if status.Problem != nil {
 				return status.Problem
 			}
@@ -335,8 +348,8 @@ func codexCLI(ctx context.Context, args []string, input io.Reader, out *codexSta
 		return codexProblem("AUTH_REQUIRED", "Sign in with the installed Codex CLI first")
 	}
 	if mode == "enroll" {
-		if !*keyStdin || strings.TrimSpace(*workspace) == "" {
-			return codexProblem("INVALID_ARGUMENT", "Codex enrollment requires --workspace and --key-stdin")
+		if !*keyStdin {
+			return codexProblem("INVALID_ARGUMENT", "Codex enrollment requires --key-stdin")
 		}
 		return codexEnroll(ctx, dir, home, binary, version, *origin, *workspace, input, out)
 	}
@@ -348,9 +361,23 @@ func codexEnroll(ctx context.Context, dir, home, binary, version, site, workspac
 	if err != nil {
 		return codexProblem("INVALID_ARGUMENT", "Invalid Codex control plane origin")
 	}
-	grant, err := openCodexWorkspace(workspace, dir, home)
-	if err != nil {
-		return err
+	var grant codexWorkspace
+	if workspace != "" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		if workspace == "~" || strings.HasPrefix(workspace, "~/") || (runtime.GOOS == "windows" && strings.HasPrefix(workspace, `~\`)) {
+			workspace = filepath.Join(userHome, workspace[1:])
+		}
+		absolute, err := filepath.Abs(workspace)
+		if err != nil {
+			return err
+		}
+		grant, err = validateCodexRoot(absolute, dir, home, userHome)
+		if err != nil {
+			return err
+		}
 	}
 	s, err := openCodexStore(dir, true)
 	if err != nil {
@@ -391,8 +418,12 @@ func codexEnroll(ctx context.Context, dir, home, binary, version, site, workspac
 	if err != nil {
 		return codexProblem("ENGINE_UNAVAILABLE", "The control plane returned an invalid account origin")
 	}
+	paths := codexWorkspaceGrants(s)
+	if grant.project.Path != "" {
+		paths = addCodexGrant(paths, grant.project.Path)
+	}
 	if err := s.putAll(map[string]string{"owner": strconv.FormatInt(result.Owner, 10), "deviceKind": codexKind,
-		"codexServer": site, "codexAPI": api, "codexSTUN": result.Settings.STUN, "codexWorkspace": grant.project.Path}); err != nil {
+		"codexServer": site, "codexAPI": api, "codexSTUN": result.Settings.STUN, codexWorkspaceGrantsKey: string(codexJSON(paths))}); err != nil {
 		return err
 	}
 	out.emit(codexCLIStatus{Type: "enrolled", State: "stopped", DeviceID: s.deviceID(), Owner: result.Owner,
@@ -400,7 +431,16 @@ func codexEnroll(ctx context.Context, dir, home, binary, version, site, workspac
 	return nil
 }
 
-func codexServiceRequest(ctx context.Context, dir, mode string) (codexCLIStatus, error) {
+type codexServiceHTTPError struct {
+	code int
+	pid  int
+}
+
+func (e *codexServiceHTTPError) Error() string {
+	return "Codex gateway returned HTTP " + strconv.Itoa(e.code)
+}
+
+func codexServiceRequest(ctx context.Context, dir, mode string, expectedPID int) (codexCLIStatus, error) {
 	var status codexCLIStatus
 	raw, err := os.ReadFile(filepath.Join(dir, "gateway.json"))
 	if err != nil {
@@ -413,11 +453,13 @@ func codexServiceRequest(ctx context.Context, dir, mode string) (codexCLIStatus,
 	if err := codexSecurePath(gateway.Socket, false); err != nil {
 		return status, err
 	}
-	client := codexUnixClient(gateway.Socket, 0)
+	client := codexUnixClient(gateway.Socket, expectedPID)
 	defer client.CloseIdleConnections()
 	method, timeout := http.MethodGet, 2*time.Second
 	if mode == "desktop" {
 		method, timeout = http.MethodPost, 40*time.Second
+	} else if mode == "stop" {
+		method = http.MethodPost
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -425,13 +467,110 @@ func codexServiceRequest(ctx context.Context, dir, mode string) (codexCLIStatus,
 	if err != nil {
 		return status, err
 	}
+	var peer atomic.Int64
+	if mode == "stop" {
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			pid, _ := codexPeerPID(info.Conn.(*net.UnixConn))
+			peer.Store(int64(pid))
+		}}))
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return status, err
 	}
 	defer res.Body.Close()
+	if mode == "stop" && res.StatusCode != http.StatusAccepted && res.StatusCode != http.StatusOK {
+		return status, &codexServiceHTTPError{code: res.StatusCode, pid: int(peer.Load())}
+	}
 	err = json.NewDecoder(io.LimitReader(res.Body, 32<<10)).Decode(&status)
 	return status, err
+}
+
+func stopCodexDevice(ctx context.Context, dir string) error {
+	meta, err := readDeviceMetadata(dir)
+	if err != nil || len(meta) == 0 {
+		return err
+	}
+	if meta["deviceKind"] != codexKind {
+		return codexProblem("FORBIDDEN", "The directory does not belong to a Codex device")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	lock := flock.New(filepath.Join(dir, "device.lock"))
+	defer lock.Close()
+	for {
+		free, err := lock.TryLock()
+		if err != nil || free {
+			return err
+		}
+		status, err := codexServiceRequest(ctx, dir, "stop", 0)
+		if errors.Is(err, os.ErrNotExist) || codexDeadSocket(err) {
+			// The daemon may be creating or removing the socket while holding the lock.
+			select {
+			case <-ctx.Done():
+				return codexProblem("BUSY", "Timed out waiting for the Codex device to stop")
+			case <-time.After(75 * time.Millisecond):
+				continue
+			}
+		}
+		var httpErr *codexServiceHTTPError
+		if errors.As(err, &httpErr) && (httpErr.code == http.StatusNotFound || httpErr.code == http.StatusMethodNotAllowed || httpErr.code == http.StatusNotImplemented) {
+			if err := stopLegacyCodexDevice(ctx, dir, httpErr.pid); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				return err
+			}
+		} else if status.Problem != nil {
+			return status.Problem
+		}
+		break
+	}
+	if free, err := lock.TryLockContext(ctx, 75*time.Millisecond); !free || err != nil {
+		return codexProblem("BUSY", "Timed out waiting for the Codex device to stop")
+	}
+	return nil
+}
+
+func stopLegacyCodexDevice(ctx context.Context, dir string, pid int) error {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		return codexProblem("UNSUPPORTED", "This Codex daemon does not support the private stop endpoint")
+	}
+	refused := codexProblem("FORBIDDEN", "The socket peer could not be verified as the Codex daemon for this device")
+	if pid <= 1 || pid == os.Getpid() {
+		return refused
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	defer process.Release()
+	args, err := codexLegacyProcessArgs(pid)
+	if err != nil || len(args) < 3 || args[1] != "codex" || args[2] != "run" {
+		return refused
+	}
+	flags := flag.NewFlagSet("codex run", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	data := flags.String("data", "", "")
+	if err := flags.Parse(args[3:]); err != nil || flags.NArg() != 0 {
+		return refused
+	}
+	if flags.NFlag() == 0 {
+		// Without a flag, the default can depend on the old process's environment.
+		status, err := codexServiceRequest(ctx, dir, "status", pid)
+		if err != nil || status.Type != "status" || status.DeviceKind != codexKind || !filepath.IsAbs(status.Data) {
+			return refused
+		}
+		*data = status.Data
+	} else if !filepath.IsAbs(*data) {
+		cwd, err := codexLegacyProcessCwd(ctx, pid)
+		if err != nil || !filepath.IsAbs(cwd) {
+			return refused
+		}
+		*data = filepath.Join(cwd, *data)
+	}
+	actual, err := resolveDataDir(*data)
+	if err != nil || !inside(actual, dir) || !inside(dir, actual) {
+		return refused
+	}
+	return process.Signal(syscall.SIGTERM)
 }
 
 func runCodexDevice(parent context.Context, dir, home, binary, version string, out *codexStatusOutput) error {
@@ -441,7 +580,7 @@ func runCodexDevice(parent context.Context, dir, home, binary, version string, o
 	}
 	defer storage.lock.Close()
 	owner := storage.deviceOwner()
-	if owner <= 0 || storage.get("codexServer") == "" || storage.get("codexWorkspace") == "" {
+	if owner <= 0 || storage.get("codexServer") == "" {
 		return codexProblem("NOT_ENROLLED", "Enroll this Codex device first")
 	}
 	site, err := bridgeOrigin(storage.get("codexServer"))
@@ -452,7 +591,7 @@ func runCodexDevice(parent context.Context, dir, home, binary, version string, o
 	if err != nil {
 		return err
 	}
-	workspace, err := openCodexWorkspace(storage.get("codexWorkspace"), dir, home)
+	workspaces, err := newCodexWorkspaces(storage, home)
 	if err != nil {
 		return err
 	}
@@ -472,7 +611,7 @@ func runCodexDevice(parent context.Context, dir, home, binary, version string, o
 	defer api.client.CloseIdleConnections()
 
 	push := newCodingPushClient(site, client, storage.identity, owner)
-	backend, err := newCodexBackend(ctx, supervisor, storage, workspace, site, version, push)
+	backend, err := newCodexBackend(ctx, supervisor, storage, workspaces, site, version, push, api)
 	if err != nil {
 		return err
 	}
@@ -514,7 +653,7 @@ func runCodexDevice(parent context.Context, dir, home, binary, version string, o
 		status.State, status.Relay = state, relay
 		out.emit(status)
 	}
-	gateway := &codexGateway{ctx: ctx, supervisor: supervisor, status: func() codexCLIStatus {
+	gateway := &codexGateway{ctx: ctx, supervisor: supervisor, stop: cancel, status: func() codexCLIStatus {
 		statusMu.Lock()
 		defer statusMu.Unlock()
 		result := status

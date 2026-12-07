@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -40,20 +41,13 @@ type codexLiveFixture struct {
 	path               string
 	upstream           *httptest.Server
 	requests           chan string
+	stream             chan struct{}
 	calls              atomic.Int64
 }
 
 func newCodexLiveFixture(t *testing.T, rules ...string) *codexLiveFixture {
 	t.Helper()
-	parent, err := os.MkdirTemp("", "iagent-codex-test-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(parent) })
-	parent, err = canonical(parent)
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := codexTestDir(t)
 	home, root := filepath.Join(parent, "codex-home"), filepath.Join(parent, "workspace")
 	for _, dir := range []string{home, root} {
 		if err := os.Mkdir(dir, 0700); err != nil {
@@ -71,7 +65,7 @@ func newCodexLiveFixture(t *testing.T, rules ...string) *codexLiveFixture {
 		t.Fatal(err)
 	}
 	t.Logf("live codex-cli %s with a disposable Codex home", version)
-	f := &codexLiveFixture{t: t, ctx: ctx, home: home, root: root, binary: binary, parent: parent, requests: make(chan string, 32)}
+	f := &codexLiveFixture{t: t, ctx: ctx, home: home, root: root, binary: binary, parent: parent, requests: make(chan string, 32), stream: make(chan struct{})}
 	f.upstream = httptest.NewServer(http.HandlerFunc(f.model))
 	t.Cleanup(f.upstream.Close)
 	config := fmt.Sprintf(`model = "gpt-5.5-codex"
@@ -79,7 +73,15 @@ model_provider = "fixture"
 
 [model_providers.fixture]
 name = "Disposable model fixture"
-base_url = %q
+base_url = %[1]q
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+
+[model_providers.fixture-other]
+name = "Second disposable model fixture"
+base_url = %[1]q
 wire_api = "responses"
 requires_openai_auth = false
 request_max_retries = 0
@@ -106,10 +108,10 @@ default_mode_request_user_input = true
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = storage.lock.Close() })
-	if err := storage.put("owner", strconv.Itoa(codexTestOwner)); err != nil {
+	if err := storage.putAll(map[string]string{"owner": strconv.Itoa(codexTestOwner), codexWorkspaceGrantsKey: string(codexJSON([]string{root}))}); err != nil {
 		t.Fatal(err)
 	}
-	workspace, err := openCodexWorkspace(root, data, home)
+	workspaces, err := newCodexWorkspaces(storage, home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +123,7 @@ default_mode_request_user_input = true
 	}
 	t.Cleanup(f.supervisor.close)
 	t.Cleanup(stopService)
-	f.backend, err = newCodexBackend(service, f.supervisor, storage, workspace, f.upstream.URL, version, nil)
+	f.backend, err = newCodexBackend(service, f.supervisor, storage, workspaces, f.upstream.URL, version, nil, newUpstream(f.upstream.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +137,31 @@ default_mode_request_user_input = true
 	}
 	t.Cleanup(f.gateway.close)
 	return f
+}
+
+func codexTestDir(t *testing.T) string {
+	t.Helper()
+	base := ""
+	switch runtime.GOOS {
+	case "darwin":
+		base = "/tmp" // The default macOS temp directory is inside protected /private/var.
+	case "windows":
+		var err error
+		base, err = os.UserHomeDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent, err := os.MkdirTemp(base, "iagent-codex-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(parent) })
+	parent, err = canonical(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parent
 }
 
 func (f *codexLiveFixture) model(w http.ResponseWriter, r *http.Request) {
@@ -183,7 +210,10 @@ func (f *codexLiveFixture) model(w http.ResponseWriter, r *http.Request) {
 		event("response.completed", map[string]any{"response": map[string]any{"id": id, "model": body.Model, "status": "completed", "output": []any{item},
 			"usage": map[string]int{"input_tokens": 9, "output_tokens": 5, "total_tokens": 14}}})
 	}
-	if !answered && (strings.Contains(user, "ASK_FIXTURE") || strings.Contains(user, "ESCAPE_FIXTURE") || strings.Contains(user, "TOOL_FIXTURE")) {
+	escape := strings.Contains(user, "ESCAPE_FIXTURE")
+	crossRoot := strings.Contains(user, "CROSS_ROOT_FIXTURE")
+	tool := strings.Contains(user, "TOOL_FIXTURE")
+	if !answered && (strings.Contains(user, "ASK_FIXTURE") || escape || crossRoot || tool) {
 		name := "request_user_input"
 		var args any = map[string]any{"questions": []any{
 			map[string]any{"id": "first", "header": "First", "question": "Choose the first fixture answer", "options": []any{
@@ -191,11 +221,14 @@ func (f *codexLiveFixture) model(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": "second", "header": "Second", "question": "Choose the second fixture answer", "options": []any{
 				map[string]string{"label": "Three", "description": "Third choice"}, map[string]string{"label": "Four", "description": "Fourth choice"}}},
 		}}
-		if strings.Contains(user, "ESCAPE_FIXTURE") || strings.Contains(user, "TOOL_FIXTURE") {
+		if escape || crossRoot || tool {
 			name = "exec_command"
 			target := filepath.Join(f.parent, "escape.txt")
+			if crossRoot {
+				target = filepath.Join(f.parent, "second", "workspace", "escape.txt")
+			}
 			command := "/usr/bin/touch " + shellArg(target)
-			if strings.Contains(user, "TOOL_FIXTURE") {
+			if tool {
 				command = "/bin/echo fixture-approval"
 			}
 			if slices.ContainsFunc(body.Tools, func(tool struct{ Name string }) bool { return tool.Name == "shell_command" }) {
@@ -220,6 +253,13 @@ func (f *codexLiveFixture) model(w http.ResponseWriter, r *http.Request) {
 		"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}}})
 	event("response.output_text.delta", map[string]any{"item_id": itemID, "output_index": 0, "content_index": 0, "delta": "fixture "})
 	w.(http.Flusher).Flush()
+	if strings.Contains(user, "STREAM_FIXTURE") {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-f.stream:
+		}
+	}
 	if strings.Contains(user, "BLOCK_FIXTURE") {
 		select {
 		case <-r.Context().Done():
@@ -287,18 +327,25 @@ func (f *codexLiveFixture) readyTurn(chat string) string {
 
 func (f *codexLiveFixture) seed(c *codexRPC) (string, string) {
 	f.t.Helper()
+	return f.seedAt(c, f.root, "fixture")
+}
+
+func (f *codexLiveFixture) seedAt(c *codexRPC, root, provider string) (string, string) {
+	f.t.Helper()
 	var started struct{ Thread codexThread }
-	params := f.backend.hostPolicy(f.root)
+	params := f.backend.hostPolicy(root, root)
 	params["historyMode"] = "paginated"
+	params["modelProvider"] = provider
 	f.call(c, "thread/start", params, &started)
 	var reply struct{ Turn codexTurn }
 	f.call(c, "turn/start", map[string]any{"threadId": started.Thread.ID, "input": []codexInput{codexTextInput("seed fixture")}}, &reply)
 	f.wait("seeded native turn to finish", func() bool {
-		thread, err := f.backend.readThread(f.ctx, c, started.Thread.ID)
-		if err != nil || thread.Status.Type != "idle" {
+		var replyThread struct{ Thread codexThread }
+		err := c.call(f.ctx, "thread/read", map[string]any{"threadId": started.Thread.ID, "includeTurns": false}, &replyThread)
+		if err != nil || replyThread.Thread.Status.Type != "idle" {
 			return false
 		}
-		turns, err := codexReadTurns(f.ctx, c, thread)
+		turns, err := codexReadTurns(f.ctx, c, replyThread.Thread)
 		return err == nil && slices.ContainsFunc(turns, func(turn codexTurn) bool {
 			return turn.ID == reply.Turn.ID && turn.Status == "completed" && len(turn.Items) >= 2
 		})
@@ -434,6 +481,78 @@ func TestCodexNativeQueueSteerAndInterrupt(t *testing.T) {
 	t.Log("idle admission, native queue, separate steer, and interrupt-to-completion verified")
 }
 
+func TestCodexNativeIdleSendAndTurnModels(t *testing.T) {
+	f := newCodexLiveFixture(t)
+	request := rpc{Op: "send", OperationID: "direct-idle-send", Text: "STREAM_FIXTURE"}
+	a := f.action(request)
+	if a.Status != codexAccepted || !codexID(a.TurnID) || a.QueueID != "" || !codexID(a.Chat) {
+		t.Fatalf("idle turn/start receipt = %+v", a)
+	}
+	if turn := f.readyTurn(a.Chat); turn != a.TurnID {
+		t.Fatalf("turn/start recorded %s, active turn is %s", a.TurnID, turn)
+	}
+	child, err := f.supervisor.child()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := f.backend.nativeQueue(f.ctx, child.rpc, a.Chat); err != nil || len(queued) != 0 {
+		t.Fatalf("idle send native queue = %+v, %v", queued, err)
+	}
+	if retry := f.action(request); retry.Chat != a.Chat || retry.TurnID != a.TurnID || retry.QueueID != "" {
+		t.Fatalf("idle send replay = %+v", retry)
+	}
+	var streaming historySnapshot
+	f.wait("live assistant text and configured model", func() bool {
+		streaming, err = f.backend.History(f.ctx, f.peer(), a.Chat, 0)
+		return err == nil && streaming.Busy && slices.ContainsFunc(streaming.Messages, func(m historyMessage) bool {
+			return m.TurnID == a.TurnID && m.Role == "assistant" && m.Text == "fixture " && m.Source != nil && m.Source.Model == "gpt-5.5-codex"
+		})
+	})
+	f.supervisor.publish(codexNativeEvent{generation: child.generation, rpc: child.rpc, frame: codexFrame{Method: "model/rerouted",
+		Params: codexJSON(map[string]string{"threadId": a.Chat, "turnId": a.TurnID, "toModel": "fixture-reroute"})}})
+	f.wait("model reroute in the live transcript", func() bool {
+		page, err := f.backend.History(f.ctx, f.peer(), a.Chat, 0)
+		return err == nil && slices.ContainsFunc(page.Messages, func(m historyMessage) bool {
+			return m.TurnID == a.TurnID && m.Source != nil && m.Source.Model == "fixture-reroute"
+		})
+	})
+	close(f.stream)
+	var complete historySnapshot
+	f.wait("persisted turn text and durable resolution", func() bool {
+		complete, err = f.backend.History(f.ctx, f.peer(), a.Chat, 0)
+		status, statusErr := f.backend.operationStatus(f.ctx, a.OperationID)
+		return err == nil && statusErr == nil && status.Status == codexResolved && !complete.Busy && slices.ContainsFunc(complete.Messages, func(m historyMessage) bool {
+			return m.TurnID == a.TurnID && m.Text == "fixture 回复" && m.Source != nil && m.Source.Model == "fixture-reroute"
+		})
+	})
+	watch := newHistoryWatch(a.Chat, "stream-fixture", 0, streaming, streaming.digest())
+	update, changed := watch.update(complete)
+	if complete.generation != streaming.generation || !changed || update.Event != "history.update" || update.Digest != complete.digest() {
+		t.Fatalf("stream completion did not produce an incremental v2 history update: %+v", update)
+	}
+
+	local := f.client()
+	f.wait("idle writer handoff for the second model", func() bool {
+		return local.call(f.ctx, "thread/resume", map[string]any{"threadId": a.Chat, "excludeTurns": true}, nil) == nil
+	})
+	var second struct{ Turn codexTurn }
+	f.call(local, "turn/start", map[string]any{"threadId": a.Chat, "model": "gpt-5.4", "input": []codexInput{codexTextInput("second model fixture")}}, &second)
+	f.wait("two assistant turns to retain their individual models", func() bool {
+		page, err := f.backend.History(f.ctx, f.peer(), a.Chat, 0)
+		if err != nil || page.Busy {
+			return false
+		}
+		models := map[string]string{}
+		for _, m := range page.Messages {
+			if m.Role == "assistant" && m.Source != nil {
+				models[m.TurnID] = m.Source.Model
+			}
+		}
+		return models[a.TurnID] == "fixture-reroute" && models[second.Turn.ID] == "gpt-5.4"
+	})
+	t.Log("direct turn/start receipt, idempotent replay, streaming history updates, model reroute, and per-turn model attribution verified")
+}
+
 func TestCodexNativeApprovalConvergence(t *testing.T) {
 	f := newCodexLiveFixture(t)
 	watcher := f.client()
@@ -481,7 +600,7 @@ func TestCodexNativePermissionCeilingAndLocalImage(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, path := range []string{"../outside.txt", "linked.txt"} {
-			if value, err := f.backend.Call(f.ctx, f.peer(), rpc{Op: "files.read", Path: path}); err == nil {
+			if value, err := f.backend.Call(f.ctx, f.peer(), rpc{Op: "files.read", Project: codexProjectID(f.root), Path: path}); err == nil {
 				t.Fatalf("workspace escape %q returned %#v", path, value)
 			}
 		}
@@ -544,6 +663,140 @@ func TestCodexNativePermissionCeilingAndLocalImage(t *testing.T) {
 	t.Log("native localImage delivery, upload cleanup, canonical filesystem limits, and a denied out-of-root write verified")
 }
 
+func TestCodexNativeMultiWorkspaceDiscovery(t *testing.T) {
+	f := newCodexLiveFixture(t)
+	local := f.client()
+	second := filepath.Join(f.parent, "second", "workspace")
+	configured := filepath.Join(f.parent, "configured [project]")
+	registered := filepath.Join(f.parent, "native-project")
+	checkout := filepath.Join(f.home, "worktrees", "fixture-id", "checkout")
+	private := filepath.Join(f.home, "private")
+	for _, path := range []string{second, configured, registered, filepath.Dir(checkout), private} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config, err := os.OpenFile(filepath.Join(f.home, "config.toml"), os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fmt.Fprintf(config, "\n[projects.%q]\ntrust_level = \"trusted\"\n", configured)
+	closeErr := config.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("cannot save project config: %v, %v", err, closeErr)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(f.ctx, "git", args...)
+		cmd.Dir = registered
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(registered, "fixture.txt"), []byte("linked worktree fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("init", "-q")
+	git("add", "fixture.txt")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
+	git("worktree", "add", "--detach", checkout, "HEAD")
+	f.call(local, "project/create", map[string]any{"idempotencyKey": "native-project-fixture", "name": "Native projects",
+		"roots": []map[string]string{{"path": registered}, {"path": checkout}, {"path": private}}}, nil)
+	archivedChat, _ := f.seedAt(local, second, "fixture-other")
+	f.call(local, "thread/archive", map[string]string{"threadId": archivedChat}, nil)
+	activeChat, _ := f.seed(local)
+	outsideChat, _ := f.seedAt(local, private, "fixture")
+
+	call := func(q rpc) any {
+		t.Helper()
+		value, err := f.backend.Call(f.ctx, f.peer(), q)
+		if err != nil {
+			t.Fatalf("%s: %v", q.Op, err)
+		}
+		return value
+	}
+	id := func(path string) string { return "codex-" + digest([]byte(pathKey(path)))[:24] }
+	projectIDs := map[string]string{
+		id(f.root): filepath.Base(f.parent) + "/workspace", id(second): "second/workspace", id(configured): filepath.Base(configured),
+		id(registered): "native-project", id(checkout): "checkout",
+	}
+	projects := call(rpc{Op: "projects"}).([]map[string]any)
+	if len(projects) != len(projectIDs) {
+		t.Fatalf("discovered projects = %+v", projects)
+	}
+	for _, project := range projects {
+		if len(project) != 3 || project["rootId"] != project["id"] || project["name"] != projectIDs[project["id"].(string)] {
+			t.Fatalf("invalid project descriptor %+v", project)
+		}
+	}
+	state := call(rpc{Op: "state"}).(map[string]any)
+	if sessions := state["chats"].([]codexSession); len(sessions) != 1 || sessions[0].ID != activeChat || sessions[0].Project != id(f.root) {
+		t.Fatalf("active sessions = %+v, private thread = %s", sessions, outsideChat)
+	}
+	archived := call(rpc{Op: "sessions.list", params: map[string]any{"archived": true}}).([]codexSession)
+	if len(archived) != 1 || archived[0].ID != archivedChat || archived[0].Project != id(second) || archived[0].ProviderID != "fixture-other" || archived[0].Model != "gpt-5.5-codex" {
+		t.Fatalf("archived sessions across model providers = %+v", archived)
+	}
+	roots := call(rpc{Op: "workspace-roots", Project: id(second)}).([]map[string]any)
+	if len(roots) != 1 || roots[0]["project"] != id(second) || roots[0]["revision"] != id(second) {
+		t.Fatalf("selected workspace roots = %+v", roots)
+	}
+	for _, q := range []rpc{
+		{Op: "files.list", Project: id(f.root), RootID: id(second)},
+		{Op: "workspace-roots", Project: id(private)},
+		{Op: "session.queueState", Chat: activeChat, Project: id(second)},
+		{Op: "projects.open", Path: private},
+	} {
+		var problem *engineProblem
+		if _, err := f.backend.Call(f.ctx, f.peer(), q); !errors.As(err, &problem) || problem.Code != "FORBIDDEN" {
+			t.Fatalf("cross-root or private %s = %v", q.Op, err)
+		}
+	}
+	if _, err := f.backend.History(f.ctx, f.peer(), outsideChat, 0); err == nil {
+		t.Fatal("private thread history was exposed")
+	}
+	file := call(rpc{Op: "files.read", RootID: id(checkout), Path: "fixture.txt"}).(fileText)
+	if file.Text != "linked worktree fixture" {
+		t.Fatalf("linked worktree file = %+v", file)
+	}
+	for _, op := range []string{"git.status", "git.diff", "git.branches"} {
+		var problem *engineProblem
+		if _, err := f.backend.Call(f.ctx, f.peer(), rpc{Op: op, Project: id(checkout), Path: "fixture.txt"}); !errors.As(err, &problem) || problem.Code != "UNSUPPORTED" {
+			t.Fatalf("linked worktree %s = %v", op, err)
+		}
+	}
+	added := filepath.Join(f.parent, "explicit-project")
+	if err := os.Mkdir(added, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if project := call(rpc{Op: "projects.open", Path: added}).(map[string]any); project["id"] != id(added) {
+		t.Fatalf("open project = %+v", project)
+	}
+	if paths := codexWorkspaceGrants(f.backend.workspaces.storage); !slices.Equal(paths, []string{f.root, added}) {
+		t.Fatalf("persisted grants = %v", paths)
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		a := f.action(rpc{Op: "send", Project: id(f.root), OperationID: "cross-root-send", Text: "CROSS_ROOT_FIXTURE"})
+		f.wait("single-root sandbox to deny a write to the other authorized project", func() bool {
+			for len(f.requests) > 0 {
+				raw := <-f.requests
+				if strings.Contains(raw, "function_call_output") && strings.Contains(raw, "escape.txt") &&
+					(strings.Contains(raw, "Operation not permitted") || strings.Contains(raw, "Permission denied")) {
+					return true
+				}
+			}
+			return false
+		})
+		if history, err := f.backend.History(f.ctx, f.peer(), a.Chat, 0); err != nil || history.Project != id(f.root) {
+			t.Fatalf("new send history project = %q, %v", history.Project, err)
+		}
+		if _, err := os.Stat(filepath.Join(second, "escape.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sibling workspace was writable: %v", err)
+		}
+	}
+	t.Log("active and archived provider discovery, config and native project roots, explicit grants, linked files, and single-root access verified")
+}
+
 func TestCodexNativeDesktopVersionProbe(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS canonical Desktop socket probe")
@@ -598,7 +851,7 @@ func TestCodexNativeProcessWriterLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	params := f.backend.hostPolicy(f.root)
+	params := f.backend.hostPolicy(f.root, f.root)
 	params["threadId"], params["excludeTurns"] = chat, true
 	err = child.rpc.call(f.ctx, "thread/resume", params, nil)
 	var native *codexNativeError
@@ -616,7 +869,7 @@ func TestCodexNativeProcessWriterLock(t *testing.T) {
 	params["lastTurnId"], params["deferGoalContinuation"] = turn, true
 	var fork codexWriterReply
 	f.call(child.rpc, "thread/fork", params, &fork)
-	if fork.Thread.ID == chat || !f.backend.writerPolicy(fork, f.root) {
+	if fork.Thread.ID == chat || !f.backend.writerPolicy(fork, f.root, f.root) {
 		t.Fatalf("separate native process could not fork under the host policy: %#v", fork)
 	}
 	delete(params, "lastTurnId")
@@ -630,12 +883,19 @@ func TestCodexNativeProcessWriterLock(t *testing.T) {
 
 func TestCodexNativeEnroll(t *testing.T) {
 	f := newCodexLiveFixture(t)
+	t.Setenv("CODEX_HOME", f.home)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", f.parent)
+	} else {
+		t.Setenv("HOME", f.parent)
+	}
 	authority, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	key := "iac_" + b64.EncodeToString(authority.PublicKey().Bytes()) + "." + randomID(24)
-	registered := make(chan string, 1)
+	registered := make(chan string, 3)
+	var registrations atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.URL.Path != "/site-api/coding/device-key/redeem" || r.Header.Get("Authorization") != "Bearer "+key {
 			http.Error(w, "invalid enrollment", http.StatusForbidden)
@@ -645,7 +905,11 @@ func TestCodexNativeEnroll(t *testing.T) {
 			Device, Proof string
 			Owner         int64
 		}
-		if json.NewDecoder(r.Body).Decode(&data) != nil || data.Owner != 0 {
+		var owner int64
+		if registrations.Load() != 0 {
+			owner = codexTestOwner
+		}
+		if json.NewDecoder(r.Body).Decode(&data) != nil || data.Owner != owner {
 			http.Error(w, "invalid device identity", http.StatusBadRequest)
 			return
 		}
@@ -661,27 +925,124 @@ func TestCodexNativeEnroll(t *testing.T) {
 			return
 		}
 		registered <- data.Device
+		registrations.Add(1)
 		jsonReply(w, 200, deviceKeyResponse{Owner: codexTestOwner, Settings: agentSettings{MultiRelay: true}})
 	}))
 	defer server.Close()
 	dir := filepath.Join(f.parent, "enrolled")
-	var output bytes.Buffer
-	err = codexEnroll(f.ctx, dir, f.home, f.binary, f.backend.version, server.URL, f.root, strings.NewReader(key+"\n"), &codexStatusOutput{w: &output})
+	enroll := func(workspace ...string) codexCLIStatus {
+		t.Helper()
+		var output bytes.Buffer
+		args := append([]string{"enroll", "--data", dir, "--server", server.URL, "--key-stdin"}, workspace...)
+		if err := codexCLI(f.ctx, args, strings.NewReader(key+"\n"), &codexStatusOutput{w: &output}); err != nil {
+			t.Fatal(err)
+		}
+		var status codexCLIStatus
+		if json.Unmarshal(output.Bytes(), &status) != nil || status.Type != "enrolled" || status.Owner != codexTestOwner || status.DeviceKind != codexKind || strings.Contains(output.String(), key) {
+			t.Fatalf("invalid enrollment status %s", output.String())
+		}
+		if id := <-registered; id != status.DeviceID {
+			t.Fatal("persisted identity and the enrolled device do not match")
+		}
+		return status
+	}
+	first := enroll()
+	meta, err := readDeviceMetadata(dir)
+	if err != nil || meta[codexWorkspaceGrantsKey] != "[]" || meta["codexServer"] != server.URL || meta["connection"] != "" {
+		t.Fatalf("invalid zero-workspace enrollment metadata: %v, %v", meta, err)
+	}
+	file := filepath.Join(dir, "device.json")
+	delete(meta, codexWorkspaceGrantsKey)
+	meta["codexWorkspace"] = f.root
+	if err := savePrivateFile(file, codexJSON(meta)); err != nil {
+		t.Fatal(err)
+	}
+	if s := enroll(); s.DeviceID != first.DeviceID {
+		t.Fatal("re-enrollment changed the device identity")
+	}
+	additional := filepath.Join(f.parent, "project with spaces")
+	if err := os.Mkdir(additional, 0700); err != nil {
+		t.Fatal(err)
+	}
+	enroll("--workspace", "~/project with spaces")
+	var persisted struct {
+		CodexWorkspaces []string
+		CodexWorkspace  *string
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.CodexWorkspace != nil || !slices.Equal(persisted.CodexWorkspaces, []string{f.root, additional}) {
+		t.Fatalf("workspace grant migration = %+v, %v", persisted, err)
+	}
+	t.Log("authenticated enrollment without a workspace, same-account re-enrollment, legacy grant migration, and tilde expansion verified")
+}
+
+func TestCodexNativeGracefulHandoff(t *testing.T) {
+	f := newCodexLiveFixture(t)
+	t.Setenv("CODEX_HOME", f.home)
+	dir := filepath.Join(f.parent, "handoff")
+	storage, err := openCodexStore(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var status codexCLIStatus
-	if json.Unmarshal(output.Bytes(), &status) != nil || status.Type != "enrolled" || status.Owner != codexTestOwner || status.DeviceKind != "codex" {
-		t.Fatalf("invalid enrollment status %s", output.String())
+	if err := storage.putAll(map[string]string{"owner": strconv.Itoa(codexTestOwner), "codexServer": f.upstream.URL}); err != nil {
+		t.Fatal(err)
 	}
-	meta, err := readDeviceMetadata(dir)
-	if err != nil || meta["codexWorkspace"] != f.root || meta["codexServer"] != server.URL || meta["connection"] != "" || strings.Contains(output.String(), key) {
-		t.Fatalf("invalid isolated Codex binding metadata: %v", err)
+	if err := storage.lock.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if id := <-registered; id != status.DeviceID {
-		t.Fatal("persisted identity and the enrolled device do not match")
+	for range 2 {
+		ctx, cancel := context.WithCancel(f.ctx)
+		t.Cleanup(cancel)
+		done := make(chan error, 1)
+		go func() {
+			done <- runCodexDevice(ctx, dir, f.home, f.binary, f.backend.version, &codexStatusOutput{w: io.Discard})
+		}()
+		var status codexCLIStatus
+		f.wait("zero-workspace daemon gateway", func() bool {
+			status, err = codexServiceRequest(ctx, dir, "status", 0)
+			return err == nil && status.Socket != ""
+		})
+		client := codexUnixClient(status.Socket, 0)
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/_iagent/stop", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Origin", "http://localhost")
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		client.CloseIdleConnections()
+		if response.StatusCode != http.StatusForbidden {
+			t.Fatalf("browser-origin stop returned HTTP %d", response.StatusCode)
+		}
+		var output bytes.Buffer
+		if err := codexCLI(ctx, []string{"stop", "--data", dir}, strings.NewReader(""), &codexStatusOutput{w: &output}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("daemon remained live after stop")
+		}
+		for _, path := range []string{status.Socket, filepath.Join(dir, "gateway.json")} {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("daemon did not remove %s: %v", path, err)
+			}
+		}
+		if !strings.Contains(output.String(), `"state":"stopped"`) {
+			t.Fatalf("unexpected stop status %s", output.String())
+		}
+		cancel()
 	}
-	t.Log("iac_ enrollment redeemed an authenticated device proof and stored the canonical grant without a local TCP port")
+	if err := stopCodexDevice(f.ctx, dir); err != nil {
+		t.Fatalf("idempotent stop: %v", err)
+	}
+	t.Log("private stop released the device lock and remote socket, then the same zero-workspace device started again")
 }
 
 func TestCodexNativeToolApproval(t *testing.T) {

@@ -24,6 +24,7 @@ type store struct {
 }
 
 const codexKind = "codex"
+const codexWorkspaceGrantsKey = "codexWorkspaces"
 
 var errDeviceStoreBusy = errors.New("这个目录已有本地客户端运行")
 
@@ -95,8 +96,24 @@ func readDeviceMetadata(dir string) (map[string]string, error) {
 	meta := map[string]string{}
 	data, err := os.ReadFile(filepath.Join(dir, "device.json"))
 	if err == nil {
-		if err = json.Unmarshal(data, &meta); err != nil {
+		var fields map[string]json.RawMessage
+		if err = json.Unmarshal(data, &fields); err != nil {
 			return nil, err
+		}
+		for key, raw := range fields {
+			if key == codexWorkspaceGrantsKey {
+				var paths []string
+				if err := json.Unmarshal(raw, &paths); err != nil {
+					return nil, err
+				}
+				meta[key] = string(raw)
+				continue
+			}
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return nil, err
+			}
+			meta[key] = value
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -216,7 +233,18 @@ func (s *store) putAll(values map[string]string) error {
 	for k, v := range values {
 		next[k] = v
 	}
-	data, err := json.Marshal(next)
+	fields := make(map[string]any, len(next))
+	if next[codexWorkspaceGrantsKey] != "" {
+		delete(next, "codexWorkspace")
+	}
+	for key, value := range next {
+		if key == codexWorkspaceGrantsKey {
+			fields[key] = json.RawMessage(value)
+		} else {
+			fields[key] = value
+		}
+	}
+	data, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
