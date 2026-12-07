@@ -1,1 +1,1 @@
-{"version":"v0.2.5","notes":["新增远程 Codex 工作区绑定与设备接入，支持从工作台生成 macOS、Linux 和 Windows 安装命令。","新增 PWA 编码通知派发，并支持通过桥接切换 PI-Desktop 模型。"]}
+{"version":"v0.2.6","notes":["修复 macOS、Linux 和 Windows 的 Codex 设备安装程序误下载工作台页面导致校验失败的问题。控制平面模式直接从 CNB 下载，普通模式在站点下载失败或校验不符时回退至 CNB。"]}

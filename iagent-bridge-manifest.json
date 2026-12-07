@@ -1,55 +1,55 @@
 {
-  "version": "0.2.5",
-  "tag": "v0.2.5",
+  "version": "0.2.6",
+  "tag": "v0.2.6",
   "assets": [
     {
       "platform": "darwin",
       "arch": "arm64",
       "filename": "iagent-bridge-darwin-arm64",
       "size": 10738770,
-      "sha256": "65cb2d2ae4a03bac9e5b460a35da18dc05571f69187d8c346dd7d9e7a9893a72"
+      "sha256": "a5c440d4927e93461aea0f4fcec7d18c6b9ca3bef984725a8d99d5f21b3606e4"
     },
     {
       "platform": "darwin",
       "arch": "amd64",
       "filename": "iagent-bridge-darwin-amd64",
       "size": 11425680,
-      "sha256": "8192616a6e8853b4c1fe01b1f81d9e56c649fe58066eec9e3e2346fb3a6e7cfb"
+      "sha256": "93a51792a3423cef4fd80cabde3dade36e7a358026d2be4429865d6610a2d759"
     },
     {
       "platform": "windows",
       "arch": "amd64",
       "filename": "iagent-bridge-windows-amd64.exe",
       "size": 11443712,
-      "sha256": "797a4616dd9ebb9e8cdc807e0c1563cfb1df1cb9a8dda7af345f31edd3c81781"
+      "sha256": "eb9714a73efab83526fb54d7a833a40cf4582c885dbd073806b3fbf0a3357aca"
     },
     {
       "platform": "windows",
       "arch": "arm64",
       "filename": "iagent-bridge-windows-arm64.exe",
       "size": 10521600,
-      "sha256": "fbea3e17f9e7aca2a40fb9df7daa6c59080b34ebd805527d9beac51b060d0202"
+      "sha256": "ff2280a23c8e606ef66d418474cba7763224fd5945a0f901b03d4dc66681969e"
     },
     {
       "platform": "windows",
       "arch": "386",
       "filename": "iagent-bridge-windows-386.exe",
       "size": 10887168,
-      "sha256": "230f24c442ab85160df23828af0025c50ab618b1e72349b91822abdb700ffa30"
+      "sha256": "7d1c7a587057a2ee51279d41841b65b6b2904472b80abbe0bb34b4782576e5f2"
     },
     {
       "platform": "linux",
       "arch": "amd64",
       "filename": "iagent-bridge-linux-amd64",
       "size": 11186360,
-      "sha256": "1e2643ba39de82c9f16de78570976c6101d12d487586d2810ed1995778b5d887"
+      "sha256": "91a50442aa8ec4455d51a9a75021af0c7c4d64e228e489ee60025b92043af479"
     },
     {
       "platform": "linux",
       "arch": "arm64",
       "filename": "iagent-bridge-linux-arm64",
       "size": 10551480,
-      "sha256": "8083aa9b1aed47936dda2967695b80358fb003a68bd6f10540c9906f37392fd4"
+      "sha256": "17f34cb09abc674c7f5d5ab2b6625b79197de721eefdb12ad4b6a2f16fc5ca0f"
     }
   ]
 }
